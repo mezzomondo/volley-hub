@@ -45,6 +45,8 @@ def main(argv: list[str] | None = None) -> None:
     st.add_argument("--types", required=True, help='comma separated, e.g. "Jump serve,Jump-float serve"; "" to clear')
     il = sub.add_parser("import-library", help="load a season of the drill library (bundle from scripts/library-bundle.py)")
     il.add_argument("bundle")
+    ic = sub.add_parser("import-clips", help="add clips made outside the hub (manifest from scripts/clip-manifest.py)")
+    ic.add_argument("manifest")
     args = ap.parse_args(argv)
 
     if args.cmd == "create-user":
@@ -94,6 +96,9 @@ def main(argv: list[str] | None = None) -> None:
     elif args.cmd == "import-library":
         from . import library
         print(library.import_bundle(args.bundle))
+    elif args.cmd == "import-clips":
+        from . import clipfiles
+        print(clipfiles.import_manifest(args.manifest))
     elif args.cmd == "rotate-token":
         token = auth.new_token()
         with db.conn() as conn:

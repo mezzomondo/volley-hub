@@ -291,14 +291,40 @@ async def list_reports(mine: bool = False, limit: int = 20) -> list[dict]:
 
 @mcp.tool()
 async def get_clip(clip_id: int) -> dict:
-    """Status of a clip; when status is 'ready' it has a url valid for a week."""
+    """One clip: status, title, description, tags, matches, players, skills; when status is 'ready' a url valid
+    for a week."""
     return await _tool(core.get_clip, clip_id=clip_id)
 
 
 @mcp.tool()
 async def list_clips(mine: bool = False, limit: int = 50) -> list[dict]:
-    """The clip library, newest first."""
+    """The clip catalogue, newest first. To find clips use search_clips."""
     return await _tool(core.list_clips, mine=mine, limit=limit)
+
+
+@mcp.tool()
+async def search_clips(text: str | None = None, player: str | None = None, team: str | None = None,
+                       match_id: int | None = None, skill: str | None = None, tag: str | None = None,
+                       season: str | None = None, date_from: str | None = None, date_to: str | None = None,
+                       created_by: str | None = None, mine: bool = False, limit: int = 50) -> list[dict]:
+    """Search the clip catalogue: clips made with create_clip and clips the coach made himself (source 'file').
+    text matches words (and word beginnings) in title, caption, description, tags, players, skills and the
+    matches' teams and dates, best match first; the other filters are partial names (player, team or opponent,
+    skill, tag, author) or exact (match_id, season like '2026-27', dates YYYY-MM-DD on the match date).
+    Each clip has its url when ready. Search before making a new clip: it may exist already."""
+    return await _tool(core.search_clips, text=text, player=player, team=team, match_id=match_id, skill=skill,
+                       tag=tag, season=season, date_from=date_from, date_to=date_to, created_by=created_by,
+                       mine=mine, limit=limit)
+
+
+@mcp.tool()
+async def update_clip(clip_id: int, title: str | None = None, description: str | None = None,
+                      tags: list[str] | None = None, staff_only: bool | None = None) -> dict:
+    """Staff, or the clip's author: rename a clip, describe it or tag it, so it is easy to find later
+    (tags replace the old ones: pass the full list, e.g. ["stagione", "ricezione", "p1"]). staff_only (staff)
+    hides it from players."""
+    return await _tool(core.update_clip, clip_id=clip_id, title=title, description=description, tags=tags,
+                       staff_only=staff_only)
 
 
 @mcp.tool()
@@ -543,8 +569,13 @@ async def api_create_clip(user: UserDep, req: ClipRequest):
 
 
 @app.get("/api/clips")
-async def api_clips(user: UserDep, mine: bool = False, limit: int = 50):
-    return await _run(core.list_clips, user, mine=mine, limit=limit)
+async def api_clips(user: UserDep, text: str | None = None, player: str | None = None, team: str | None = None,
+                    match_id: int | None = None, skill: str | None = None, tag: str | None = None,
+                    season: str | None = None, date_from: str | None = None, date_to: str | None = None,
+                    created_by: str | None = None, mine: bool = False, limit: int = 50):
+    return await _run(core.search_clips, user, text=text, player=player, team=team, match_id=match_id, skill=skill,
+                      tag=tag, season=season, date_from=date_from, date_to=date_to, created_by=created_by,
+                      mine=mine, limit=limit)
 
 
 @app.get("/api/clips/{clip_id}")

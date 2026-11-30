@@ -12,6 +12,9 @@
 #   vh library <vault> [--diagrams] [--pdfs]
 #                        publish one season of the drill library (Sessions/ + Drills/ Markdown); text only unless
 #                        --diagrams / --pdfs (they may show handwritten names)
+#   vh clips <manifest.json>
+#                        add clips made outside the hub to the catalogue (manifest from scripts/clip-manifest.py;
+#                        entries with "skip": true are not uploaded)
 #   vh update            pull latest code on the server and restart
 #   vh backup            run the backup now
 #   vh logs [--date YYYY-MM-DD] [--days N] [--user NAME] [--event tool|http|login] [--raw]
@@ -125,6 +128,23 @@ case $cmd in
     fi
     aws s3 cp --only-show-errors "$tmp/bundle.json" "$dest/bundle.json"
     remote "/opt/volley-hub/deploy/bin/import-library.sh $(q "$season")"
+    ;;
+  clips)
+    manifest=${1:-}
+    [ -f "$manifest" ] || { echo "usage: vh clips <manifest.json> (python3 -I scripts/clip-manifest.py <season dir> > it)" >&2; exit 2; }
+    tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+    mkdir "$tmp/files"
+    python3 -I - "$manifest" "$tmp/files" <<'PY'
+import json, os, sys
+from pathlib import Path
+m = json.load(open(sys.argv[1])); root = Path(m["root"])
+for e in m["clips"]:
+    if not e.get("skip"):
+        os.symlink(root / e["file"], Path(sys.argv[2]) / f"{e['sha256']}.mp4")
+PY
+    cp "$manifest" "$tmp/manifest.json"
+    aws s3 sync --only-show-errors --delete --follow-symlinks "$tmp" "s3://$BUCKET/clip-import/"
+    remote "/opt/volley-hub/deploy/bin/import-clips.sh"
     ;;
   logs)
     day=$(date -u +%Y-%m-%d) days=1 user= event= raw=0

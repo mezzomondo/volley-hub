@@ -3,6 +3,7 @@ only returns what that user may see."""
 
 import hashlib
 import json
+import re
 from decimal import Decimal
 
 from psycopg import sql as pgsql
@@ -335,8 +336,9 @@ def stats(user: User, *, skill: str, group_by: str = "player", player: str | Non
 # ------------------------------------------------------------------ clips
 
 def _clip_public(row: dict) -> dict:
-    out = {k: row[k] for k in ("id", "title", "caption", "status", "duration_s", "created_by", "created_at", "error")
-           if k in row}
+    out = {k: row[k] for k in ("id", "title", "caption", "description", "tags", "status", "duration_s", "source",
+                               "matches", "players", "skills", "created_by", "created_at", "error")
+           if row.get(k) not in (None, [], "")}
     if row.get("status") == "ready":
         out["url"] = auth.signed_url(f"/media/clips/{row['id']}.mp4")
     return _plain([out])[0]
@@ -423,47 +425,117 @@ def create_clip(user: User, *, action_ids: list[int] | None = None, tag_ids: lis
                             (row["id"],)).fetchone()
         if row is None:
             row = c.execute("""
-                insert into clip (params_hash, title, caption, spec, created_by)
-                values (%s, %s, %s, %s, %s) returning *""",
-                (params_hash, title, caption, json.dumps(spec), user.name)).fetchone()
+                insert into clip (params_hash, title, caption, spec, created_by, match_ids)
+                values (%s, %s, %s, %s, %s, %s) returning *""",
+                (params_hash, title, caption, json.dumps(spec), user.name,
+                 sorted({s["match_id"] for s in segments}))).fetchone()
             if action_ids:
                 c.execute("insert into clip_action (clip_id, action_id) select %s, unnest(%s::bigint[])",
                           (row["id"], action_ids))
     return _clip_public(row)
 
 
+def _visible_match_ids(user: User) -> list[int]:
+    vis, params = _visible_matches_clause(user)
+    return [r["id"] for r in db.fetch_all(f"select m.id from match m where {vis}", params)]
+
+
 def _clip_visible(user: User, clip_id: int) -> dict:
+    """Players see a clip only when every match in it is one of their teams' (files with no match: staff only)."""
     row = db.fetch_one("select * from clip where id = %s", (clip_id,))
     if row is None:
         raise NotFound(f"clip {clip_id} not found")
     if not user.sees_all_teams:
-        match_ids = {s["match_id"] for s in row["spec"]["segments"]}
-        vis, params = _visible_matches_clause(user)
-        params["ids"] = list(match_ids)
-        ok = db.fetch_one(f"select count(*) as n from match m where m.id = any(%(ids)s) and {vis}", params)
-        if ok["n"] != len(match_ids):
+        ids = set(row["match_ids"] or [])
+        if row["staff_only"] or not ids or not ids <= set(_visible_match_ids(user)):
             raise NotFound(f"clip {clip_id} not found")
     return row
 
 
-def get_clip(user: User, clip_id: int) -> dict:
-    return _clip_public(_clip_visible(user, clip_id))
+_CLIP_CATALOGUE = """
+    with c as (
+        select c.*,
+               (select array_agg(distinct p.full_name order by p.full_name) from clip_action ca
+                  join action a on a.id = ca.action_id join person p on p.id = a.person_id
+                 where ca.clip_id = c.id) as players,
+               (select array_agg(distinct a.skill order by a.skill) from clip_action ca
+                  join action a on a.id = ca.action_id where ca.clip_id = c.id) as skills,
+               (select array_agg(m.played_on || ' ' || h.name || ' v ' || v.name order by m.played_on)
+                  from match m join team h on h.id = m.home_team_id join team v on v.id = m.visiting_team_id
+                 where m.id = any(c.match_ids)) as matches,
+               (select array_agg(distinct m.season_id) from match m where m.id = any(c.match_ids)) as seasons,
+               (select min(m.played_on) from match m where m.id = any(c.match_ids)) as first_date,
+               (select max(m.played_on) from match m where m.id = any(c.match_ids)) as last_date
+        from clip c
+    )
+    select *, to_tsvector('simple', concat_ws(' ', title, caption, description, array_to_string(tags, ' '),
+                                              array_to_string(players, ' '), array_to_string(skills, ' '),
+                                              array_to_string(matches, ' '))) as doc
+    from c"""
+
+
+def search_clips(user: User, text: str | None = None, player: str | None = None, team: str | None = None,
+                 match_id: int | None = None, skill: str | None = None, tag: str | None = None,
+                 season: str | None = None, date_from: str | None = None, date_to: str | None = None,
+                 created_by: str | None = None, mine: bool = False, limit: int = 50) -> list[dict]:
+    """The clip catalogue, best match first (newest first without text)."""
+    words = re.findall(r"\w+", text or "")
+    where, params = ["true"], {"limit": max(1, min(int(limit), MAX_ROWS))}
+    if words:
+        params["q"] = " | ".join(f"{w.lower()}:*" for w in words[:12])
+        params["like"] = f"%{text.strip()}%"
+        where.append("(doc @@ to_tsquery('simple', %(q)s) or concat_ws(' ', title, caption, description) ilike %(like)s)")
+    for key, value, cond in (
+            ("player", player, "array_to_string(players, '|') ilike %(player)s"),
+            ("team", team, "array_to_string(matches, '|') ilike %(team)s"),
+            ("skill", skill, "array_to_string(skills, '|') ilike %(skill)s"),
+            ("tag", tag, "array_to_string(tags, '|') ilike %(tag)s"),
+            ("created_by", created_by, "created_by ilike %(created_by)s")):
+        if value:
+            where.append(cond)
+            params[key] = f"%{value}%"
+    if match_id is not None:
+        where.append("%(match_id)s = any(match_ids)"); params["match_id"] = int(match_id)
+    if season:
+        where.append("%(season)s = any(seasons)"); params["season"] = season
+    if date_from:
+        where.append("last_date >= %(df)s::date"); params["df"] = date_from
+    if date_to:
+        where.append("first_date <= %(dt)s::date"); params["dt"] = date_to
+    if mine:
+        where.append("created_by = %(me)s"); params["me"] = user.name
+    if not user.sees_all_teams:
+        where.append("not staff_only and cardinality(match_ids) > 0 and match_ids <@ %(vis)s::int[]")
+        params["vis"] = _visible_match_ids(user)
+    rank = "ts_rank(doc, to_tsquery('simple', %(q)s)) desc, " if words else ""
+    rows = db.fetch_all(f"select * from ({_CLIP_CATALOGUE}) x where {' and '.join(where)} "
+                        f"order by {rank}created_at desc limit %(limit)s", params)
+    return [_clip_public(r) for r in rows]
 
 
 def list_clips(user: User, mine: bool = False, limit: int = 50) -> list[dict]:
-    rows = db.fetch_all("select * from clip order by id desc limit %s", (max(1, min(limit, MAX_ROWS)) * 4,))
-    out = []
-    for r in rows:
-        if mine and r["created_by"] != user.name:
-            continue
-        try:
-            _clip_visible(user, r["id"])
-        except NotFound:
-            continue
-        out.append(_clip_public(r))
-        if len(out) >= limit:
-            break
-    return out
+    return search_clips(user, mine=mine, limit=limit)
+
+
+def update_clip(user: User, clip_id: int, title: str | None = None, description: str | None = None,
+                tags: list[str] | None = None, staff_only: bool | None = None) -> dict:
+    """Staff, or whoever made the clip: rename it, describe it, tag it (replaces the tags)."""
+    row = _clip_visible(user, clip_id)
+    if not user.is_staff and row["created_by"] != user.name:
+        raise Forbidden("only staff or the clip's author can change it")
+    if staff_only is not None and not user.is_staff:
+        raise Forbidden("only staff can change who sees a clip")
+    clean = None if tags is None else sorted({t.strip().lower() for t in tags if t and t.strip()})
+    with db.conn() as c:
+        c.execute("""update clip set title = coalesce(%s, title), description = coalesce(%s, description),
+                     tags = coalesce(%s, tags), staff_only = coalesce(%s, staff_only) where id = %s""",
+                  (title, description, clean, staff_only, clip_id))
+    return get_clip(user, clip_id)
+
+
+def get_clip(user: User, clip_id: int) -> dict:
+    _clip_visible(user, clip_id)
+    return _clip_public(db.fetch_one(f"select * from ({_CLIP_CATALOGUE}) x where id = %s", (clip_id,)))
 
 
 # ------------------------------------------------------------------ staff

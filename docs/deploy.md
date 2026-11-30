@@ -62,6 +62,16 @@ Drill library (staff only; see [library.md](library.md)):
 scripts/vh library "~/Documents/Coaching/Season 2025-26"   # publish a season (text only; --diagrams, --pdfs)
 ```
 
+Clip catalogue: `search_clips` finds clips by words, player, team or opponent, skill, tag, season or date;
+`update_clip` renames, describes and tags them. Clips made outside the hub (your own ffmpeg scripts) join the
+catalogue from a manifest you can edit first (titles, description, tags, `"skip": true`, `"staff_only": true`).
+A clip linked to a match on the hub is visible to that match's teams; the others are staff only:
+
+```sh
+python3 -I scripts/clip-manifest.py ~/Documents/Onyx/2026-27 > clips.json   # partite/*/clip/, analisi/clip/
+scripts/vh clips clips.json            # upload and import; again after editing = update, no duplicates
+```
+
 Other admin commands:
 
 ```sh

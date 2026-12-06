@@ -173,9 +173,13 @@ def find_set(pieces: list[dict], set_hint: float, attack_hint: float, zone: int 
     xr = attack_zone_x(zone, side, cal)
     front_row = zone in (2, 3, 4)
     best = None
-    for k in range(1, len(pieces) - 1):
-        P, A, N = pieces[k - 1], pieces[k], pieces[k + 1]
-        (t0, g0), (t1, g1) = _meet(P, A), _meet(A, N)
+    for k in range(len(pieces)):
+        # the first or last flight of the segment has no neighbour (e.g. the ball is lost after an attack
+        # error): its own first/last point is the touch
+        P, A = (pieces[k - 1] if k else None), pieces[k]
+        N = pieces[k + 1] if k + 1 < len(pieces) else None
+        t0, g0 = _meet(P, A) if P else (0.0, 1e9)
+        t1, g1 = _meet(A, N) if N else (0.0, 1e9)
         if g0 > 40:   # the tracker lost the ball at the touch: the flight's own first point
             t0 = (A["f0"] - 0.5) / FPS
         if g1 > 40:   # ... or last point (a hard hit is often missed for a few frames)
@@ -190,7 +194,7 @@ def find_set(pieces: list[dict], set_hint: float, attack_hint: float, zone: int 
             continue
         ys = np.polyval(A["cy"], np.linspace(t0, t1, 50))
         apex_inside = 2 < int(np.argmin(ys)) < 47
-        faster = np.linalg.norm(_vel(N, t1 + 0.04)) > 1.2 * np.linalg.norm(_vel(A, t1 - 0.04))
+        faster = N is not None and np.linalg.norm(_vel(N, t1 + 0.04)) > 1.2 * np.linalg.norm(_vel(A, t1 - 0.04))
         score = (-abs(t0 - set_hint) - abs(t1 - attack_hint) + apex_inside + faster + 0.5 * min(dur, 1.2))
         if best is None or score > best["score"]:
             best = {"score": score, "t_set": t0, "t_attack": t1, "cx": A["cx"], "cy": A["cy"]}

@@ -235,8 +235,8 @@ async def create_clip(action_ids: list[int] | None = None, tag_ids: list[int] | 
     set_lines=True (attack action_ids): the set before each attack is found on the video (ball tracking) and
     drawn as a thin line with a timer of its flight in tenths of a second; lines stay on screen for the next
     attacks of the same match (fixed camera), coloured by setter, and the clip ends with a still of all of them
-    with the times. At the setter's touch the video stops for set_freeze_s seconds (default 3, 0 = none) with
-    a zoom on the setter from the ball down to the feet, to look at the footwork. No slow motion; segments run from before the set to after the attack (before_s/after_s
+    with the times. At the setter's touch the video stops for set_freeze_s seconds (default 3, 0 = none).
+    No slow motion; segments run from before the set to after the attack (before_s/after_s
     ignored). Takes about 10 s per attack to render. When ready, get_clip has set_flights: per attack the setter
     and flight_s (null when the set was not found on the video).
     Returns the clip with its status; asking again for the same clip returns the existing one."""

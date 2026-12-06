@@ -116,6 +116,24 @@ def _read(cap, start: float, end: float, fps: float):
         yield img
 
 
+def _zoom_setter(frame, clean, ball, color) -> None:
+    """Inset (top right) of the setter at the touch: from just above the ball down to the feet, 2x."""
+    import cv2
+    x, y = int(ball[0]), int(ball[1])
+    # the setter is under the ball; nearer the camera (lower in the image) players look bigger
+    h = int(np.clip(130 + (y - 200) * 0.9, 150, 320))
+    w = int(h * 0.75)
+    x0, y0 = max(0, min(W - w, x - w // 2)), max(0, min(H - h, y - int(h * 0.12)))
+    crop = clean[y0:y0 + h, x0:x0 + w]
+    scale = min(2.0, (H - 120) / h)
+    big = cv2.resize(crop, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_CUBIC)
+    bh, bw = big.shape[:2]
+    X, Y = W - bw - 20, 80
+    frame[Y:Y + bh, X:X + bw] = big
+    cv2.rectangle(frame, (X - 2, Y - 2), (X + bw + 1, Y + bh + 1), color, 2)
+    cv2.rectangle(frame, (x0, y0), (x0 + w, y0 + h), color, 1)
+
+
 def render_set_lines(spec: dict, final: Path, work: Path) -> list[dict]:
     """Attack clips with the set's flight drawn on the video and timed (see setlines.py)."""
     import cv2
@@ -155,6 +173,7 @@ def render_set_lines(spec: dict, final: Path, work: Path) -> list[dict]:
     side_of = {k: max(v, key=lambda s: tuple(v[s])) for k, v in votes.items()}
 
     # pass 2: draw
+    freeze = float(spec.get("set_freeze_s") or 0)
     colors: dict[str, tuple] = {}
     raw = work / "raw.mp4"
     out = cv2.VideoWriter(str(raw), cv2.VideoWriter_fourcc(*"mp4v"), FPS, (W, H))
@@ -205,6 +224,7 @@ def render_set_lines(spec: dict, final: Path, work: Path) -> list[dict]:
         if seg.get("attack_hint") is not None:
             results.append(r)
             group.append(r)
+        frozen = False
         for k, img in enumerate(_read(cap, seg["start"], seg["end"], fps)):
             t = k / fps
             last = img.copy()   # the closing still starts from a clean frame
@@ -224,6 +244,13 @@ def render_set_lines(spec: dict, final: Path, work: Path) -> list[dict]:
                 _paste(img, _text_patch("set not found on video", 24), 20, 20)
             _paste(img, _text_patch(label, 22), 20, H - 62)
             out.write(img)
+            if s and freeze > 0 and not frozen and t >= s["t_set"]:
+                frozen = True
+                still = img.copy()
+                _zoom_setter(still, last, setlines.pos(s, s["t_set"]), color)
+                _paste(still, _text_patch("set contact", 24, color), 20, 84)
+                for _ in range(int(FPS * freeze)):
+                    out.write(still)
         if s:
             past.append((setlines.polyline(s), color))
     closing_still()

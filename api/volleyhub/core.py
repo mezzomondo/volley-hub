@@ -373,7 +373,8 @@ _SET_INFO = """
 def create_clip(user: User, *, action_ids: list[int] | None = None, tag_ids: list[int] | None = None,
                 caption: str | None = None, title: str | None = None, before_s: float = 4.0,
                 after_s: float = 4.0, slow_motion: bool = True,
-                skill_offsets: dict[str, float] | None = None, set_lines: bool = False) -> dict:
+                skill_offsets: dict[str, float] | None = None, set_lines: bool = False,
+                set_freeze_s: float = 3.0) -> dict:
     """Queue a clip made of one segment per action/tag. The same request returns the same clip.
     set_lines: attacks only; each segment runs from before the set to after the attack, and the worker draws
     the set's flight and times it (setlines.py)."""
@@ -459,6 +460,7 @@ def create_clip(user: User, *, action_ids: list[int] | None = None, tag_ids: lis
         if not action_ids or tag_ids:
             raise ValueError("set_lines works on attack actions (action_ids), not tags")
         spec["set_lines"] = True
+        spec["set_freeze_s"] = round(max(0.0, min(float(set_freeze_s), 10.0)), 1)
     params_hash = hashlib.sha256(json.dumps(spec, sort_keys=True).encode()).hexdigest()
     with db.conn() as c:
         row = c.execute("select * from clip where params_hash = %s", (params_hash,)).fetchone()

@@ -461,6 +461,7 @@ def create_clip(user: User, *, action_ids: list[int] | None = None, tag_ids: lis
             raise ValueError("set_lines works on attack actions (action_ids), not tags")
         spec["set_lines"] = True
         spec["set_freeze_s"] = round(max(0.0, min(float(set_freeze_s), 10.0)), 1)
+        spec["set_zoom"] = "attacker"   # renderer version: the freeze zooms on who receives the set
     params_hash = hashlib.sha256(json.dumps(spec, sort_keys=True).encode()).hexdigest()
     with db.conn() as c:
         row = c.execute("select * from clip where params_hash = %s", (params_hash,)).fetchone()

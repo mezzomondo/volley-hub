@@ -74,11 +74,14 @@ scripts/vh clips clips.json            # upload and import; again after editing 
 
 Set lines: `create_clip` with `set_lines: true` (attack actions) finds the ball on the video
 (`api/volleyhub/setlines.py`, model in `api/volleyhub/models/`), draws each set's flight with a timer in tenths,
-keeps the lines on screen, colours them by setter and ends with a still of all of them; `get_clip` then lists
+keeps the lines on screen, colours them by setter and ends with a still of all of them; at the set touch the
+video stops (`set_freeze_s`) with a zoom on the attacker who receives the set (YOLOX-tiny person detector, Apache
+2.0, fetched by the Dockerfile; no zoom when he cannot be followed back from the attack with confidence); `get_clip` then lists
 `set_flights`. It needs the net position in the frame; the default fits the Onyx home hall. For another camera:
 
 ```sh
-scripts/vh admin set-calibration --match-id 7 --left 215 --right 745 --net-y 250   # posts' x, net top y (1280x720)
+scripts/vh admin set-calibration --match-id 7 --left 215 --right 745 --net-y 250 --left-base 435 --right-base 378
+# posts' x, net top y, posts' base y (floor line under the net), in the 1280x720 frame
 ```
 
 Setter names in the clip are the person's first alias, else the first name.

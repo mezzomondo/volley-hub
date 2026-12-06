@@ -9,8 +9,16 @@
 3. The worker draws the fitted flight while the ball travels, keeps earlier lines on screen (fixed camera) and
    adds a timer in tenths of a second.
 
-Net calibration (video.calibration): x of the left and right posts and y of the net top in the 1280x720 image.
+4. attacker_at_set(): a person detector (YOLOX-tiny, Apache 2.0, downloaded into the image by the Dockerfile)
+   finds the players at the ball at the attack touch; each is followed back frame by frame (overlap, size,
+   shirt colours) to the set touch, and the attacker is the one whose feet are then clearly on his team's half
+   (at the touch the blocker's hands are at the ball too). If none qualifies there is no zoom.
+
+Net calibration (video.calibration), in the 1280x720 image: x of the left and right posts, y of the net top,
+and y of the left and right post bases (the floor line under the net).
 """
+
+import os
 
 from pathlib import Path
 
@@ -19,7 +27,9 @@ import numpy as np
 FPS = 30.0
 MODEL = Path(__file__).with_name("models") / "ball.onnx"
 IN_W, IN_H, SEQ = 512, 288, 9
-DEFAULT_CALIBRATION = {"left": 215, "right": 745, "net_y": 250}   # Onyx home hall, camera in the corner
+# Onyx home hall, camera in the corner (Wessex match)
+DEFAULT_CALIBRATION = {"left": 215, "right": 745, "net_y": 250, "left_base": 435, "right_base": 378}
+PERSON_MODEL = Path(os.environ.get("PERSON_MODEL", "/opt/models/yolox_tiny.onnx"))
 PENALTY, CAP, MIN_PTS = 900.0, 12.0 ** 2, 5
 
 _session = None
@@ -191,3 +201,133 @@ def polyline(s: dict, t_end: float | None = None, n: int = 160) -> np.ndarray:
     te = s["t_attack"] if t_end is None else min(t_end, s["t_attack"])
     ts = np.linspace(s["t_set"], te, max(2, int(n * (te - s["t_set"]) / max(s["t_attack"] - s["t_set"], 1e-3))))
     return np.array([pos(s, t) for t in ts]).round().astype(np.int32)
+
+
+# ------------------------------------------------------------------ the attacker at the set touch
+
+class People:
+    """YOLOX person detector on a crop (input 416x416, letterboxed, raw BGR 0..255)."""
+    IN = 416
+
+    def __init__(self):
+        import onnxruntime as ort
+        opts = ort.SessionOptions()
+        opts.intra_op_num_threads = 2
+        self.s = ort.InferenceSession(str(PERSON_MODEL), opts, providers=["CPUExecutionProvider"])
+        grids, strides = [], []
+        for st in (8, 16, 32):
+            n = self.IN // st
+            yv, xv = np.meshgrid(np.arange(n), np.arange(n), indexing="ij")
+            grids.append(np.stack((xv, yv), 2).reshape(-1, 2))
+            strides.append(np.full((n * n, 1), st))
+        self.grid, self.stride = np.concatenate(grids), np.concatenate(strides)
+
+    def __call__(self, img, conf=0.3) -> np.ndarray:
+        import cv2
+        h, w = img.shape[:2]
+        r = min(self.IN / h, self.IN / w)
+        pad = np.full((self.IN, self.IN, 3), 114, np.uint8)
+        pad[:int(h * r), :int(w * r)] = cv2.resize(img, (int(w * r), int(h * r)))
+        o = self.s.run(None, {"images": pad.transpose(2, 0, 1)[None].astype(np.float32)})[0][0]
+        xy = (o[:, :2] + self.grid) * self.stride
+        wh = np.exp(o[:, 2:4]) * self.stride
+        score = o[:, 4] * o[:, 5]          # objectness x person
+        k = score > conf
+        if not k.any():
+            return np.zeros((0, 5))
+        boxes = np.concatenate([xy[k] - wh[k] / 2, xy[k] + wh[k] / 2], 1) / r
+        rects = [[float(b[0]), float(b[1]), float(b[2] - b[0]), float(b[3] - b[1])] for b in boxes]
+        idx = np.array(cv2.dnn.NMSBoxes(rects, score[k].tolist(), conf, 0.45)).reshape(-1)
+        return np.concatenate([boxes[idx], score[k][idx, None]], 1)
+
+
+_people = None
+
+
+def _iou(a, b):
+    x1, y1, x2, y2 = max(a[0], b[0]), max(a[1], b[1]), min(a[2], b[2]), min(a[3], b[3])
+    inter = max(0, x2 - x1) * max(0, y2 - y1)
+    return inter / ((a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter + 1e-6)
+
+
+def _shirt(img, b):
+    import cv2
+    x1, y1, x2, y2 = [int(v) for v in b[:4]]
+    h = y2 - y1
+    roi = img[max(0, y1 + int(0.15 * h)):max(0, y1 + int(0.55 * h)), max(0, x1):max(0, x2)]
+    if roi.size == 0:
+        return None
+    hist = cv2.calcHist([cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)], [0, 1, 2], None, [12, 4, 4], [0, 180, 0, 256, 0, 256])
+    return cv2.normalize(hist, hist).flatten()
+
+
+def _floor_y(x, cal):
+    x1, y1, x2, y2 = cal["left"], cal["left_base"], cal["right"], cal["right_base"]
+    return y1 + (y2 - y1) * (x - x1) / (x2 - x1)
+
+
+def attacker_at_set(frames: list[np.ndarray], ball: tuple[float, float], side: str, cal: dict):
+    """Box (x1, y1, x2, y2) of the attacker in frames[0] (the set touch); frames[-1] is the attack touch and
+    ball the ball there. None when no player can be followed back with confidence."""
+    import cv2
+    global _people
+    if not PERSON_MODEL.is_file() or "left_base" not in cal:
+        return None
+    if _people is None:
+        _people = People()
+    roi_w, roi_h = 640, 560
+    bx, by = ball
+    x0 = int(np.clip(bx - roi_w / 2, 0, frames[0].shape[1] - roi_w))
+    y0 = int(np.clip(by - 120, 0, frames[0].shape[0] - roi_h))
+    found: dict[int, np.ndarray] = {}
+
+    def people(i):
+        if i not in found:
+            p = _people(frames[i][y0:y0 + roi_h, x0:x0 + roi_w])
+            p[:, [0, 2]] += x0
+            p[:, [1, 3]] += y0
+            found[i] = p
+        return found[i]
+
+    last = len(frames) - 1
+    starts = []
+    for b in people(last):
+        w, h = b[2] - b[0], b[3] - b[1]
+        if not (b[0] - 0.4 * w <= bx <= b[2] + 0.4 * w and b[1] - 0.7 * h <= by <= b[1] + 0.35 * h):
+            continue
+        if abs(b[3] - _floor_y((b[0] + b[2]) / 2, cal)) > 0.8 * h:   # at the net, not a line judge
+            continue
+        starts.append((np.hypot(bx - (b[0] + b[2]) / 2, by - b[1]) / h, b))
+    for _, b0 in sorted(starts, key=lambda x: x[0]):
+        ref = _shirt(frames[last], b0)
+        cur, vel, lost, ok = b0, np.zeros(4), 0, ref is not None
+        for i in range(last - 1, -1, -1):
+            if not ok:
+                break
+            pred = cur[:4] + vel
+            ph = pred[3] - pred[1]
+            best = None
+            for c in people(i):
+                hc = _shirt(frames[i], c)
+                if hc is None:
+                    continue
+                o, ratio = _iou(pred, c), (c[3] - c[1]) / max(ph, 1)
+                sim = cv2.compareHist(ref, hc, cv2.HISTCMP_CORREL)
+                if o > 0.2 and 0.7 <= ratio <= 1.45 and sim > 0.2 and (best is None or o + 0.7 * sim > best[0]):
+                    best = (o + 0.7 * sim, c, hc)
+            if best:
+                vel = 0.6 * vel + 0.4 * (best[1][:4] - cur[:4])
+                cur, lost = best[1], 0
+                ref = 0.9 * ref + 0.1 * best[2]
+            else:
+                lost += 1
+                ok = lost <= 6
+                cur = np.concatenate([pred, [0]])
+        if not ok:
+            continue
+        # at the set touch the attacker is starting his approach: feet clearly on his half, away from the net
+        h = cur[3] - cur[1]
+        fy, ly = cur[3], _floor_y((cur[0] + cur[2]) / 2, cal)
+        if (fy > ly + 0.12 * h) if side == "near" else (fy < ly - 0.12 * h):
+            return cur[:4]
+    return None

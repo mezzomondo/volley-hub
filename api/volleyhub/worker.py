@@ -116,6 +116,29 @@ def _read(cap, start: float, end: float, fps: float):
         yield img
 
 
+def _zoom(frame, clean, box, color) -> None:
+    """Inset (top right) of the attacker at the set touch: the whole body with room around for the approach."""
+    import cv2
+    x1, y1, x2, y2 = box
+    w, h = x2 - x1, y2 - y1
+    cx, cy = (x1 + x2) / 2, (y1 + y2) / 2
+    ch = h * 1.5
+    cw = max(w * 2.4, ch * 0.8)
+    a, b = int(max(0, cx - cw / 2)), int(max(0, cy - ch / 2))
+    c, d = int(min(W, cx + cw / 2)), int(min(H, cy + ch / 2))
+    crop = clean[b:d, a:c]
+    if crop.size == 0:
+        return
+    scale = min(3.0, 440 / crop.shape[0], 520 / crop.shape[1])
+    big = cv2.resize(crop, (int(crop.shape[1] * scale), int(crop.shape[0] * scale)), interpolation=cv2.INTER_CUBIC)
+    bh, bw = big.shape[:2]
+    X, Y = W - bw - 20, 20
+    frame[Y:Y + bh, X:X + bw] = big
+    cv2.rectangle(frame, (X - 2, Y - 2), (X + bw + 1, Y + bh + 1), color, 2)
+    cv2.rectangle(frame, (int(x1), int(y1)), (int(x2), int(y2)), color, 1)
+    _paste(frame, _text_patch("attacker at the set contact", 18, color), X, Y + bh + 8)
+
+
 def render_set_lines(spec: dict, final: Path, work: Path) -> list[dict]:
     """Attack clips with the set's flight drawn on the video and timed (see setlines.py)."""
     import cv2
@@ -207,6 +230,17 @@ def render_set_lines(spec: dict, final: Path, work: Path) -> list[dict]:
             results.append(r)
             group.append(r)
         frozen = False
+        attacker = None
+        if s and freeze > 0:   # who receives the set: followed back from the attack touch (setlines.py)
+            cal = seg.get("calibration") or setlines.DEFAULT_CALIBRATION
+            side = side_of.get((seg["match_id"], seg.get("set_number"), seg.get("team_id")), "near")
+            span = list(_read(cap, seg["start"] + s["t_set"], seg["start"] + s["t_attack"] + 0.5 / fps, fps))
+            if len(span) >= 5:
+                try:
+                    attacker = setlines.attacker_at_set(span, tuple(setlines.pos(s, s["t_attack"])), side, cal)
+                except Exception as e:  # noqa: BLE001 - the zoom is optional
+                    log.warning("attacker not found: %s", e)
+            del span
         for k, img in enumerate(_read(cap, seg["start"], seg["end"], fps)):
             t = k / fps
             last = img.copy()   # the closing still starts from a clean frame
@@ -230,6 +264,8 @@ def render_set_lines(spec: dict, final: Path, work: Path) -> list[dict]:
                 frozen = True
                 still = img.copy()
                 _paste(still, _text_patch("set contact", 24, color), 20, 84)
+                if attacker is not None:
+                    _zoom(still, last, attacker, color)
                 for _ in range(int(FPS * freeze)):
                     out.write(still)
         if s:

@@ -51,6 +51,8 @@ def main(argv: list[str] | None = None) -> None:
     cal.add_argument("--left", type=int, required=True, help="x of the left post in the 1280x720 frame")
     cal.add_argument("--right", type=int, required=True, help="x of the right post")
     cal.add_argument("--net-y", type=int, required=True, help="y of the net top")
+    cal.add_argument("--left-base", type=int, required=True, help="y of the left post's base (floor)")
+    cal.add_argument("--right-base", type=int, required=True, help="y of the right post's base (floor)")
     ic = sub.add_parser("import-clips", help="add clips made outside the hub (manifest from scripts/clip-manifest.py)")
     ic.add_argument("manifest")
     args = ap.parse_args(argv)
@@ -105,7 +107,8 @@ def main(argv: list[str] | None = None) -> None:
     elif args.cmd == "set-calibration":
         with db.conn() as conn:
             row = conn.execute("update video set calibration = %s where match_id = %s returning id",
-                               (json.dumps({"left": args.left, "right": args.right, "net_y": args.net_y}),
+                               (json.dumps({"left": args.left, "right": args.right, "net_y": args.net_y,
+                                           "left_base": args.left_base, "right_base": args.right_base}),
                                 args.match_id)).fetchone()
         print("calibration saved" if row else "no video for that match")
     elif args.cmd == "import-clips":

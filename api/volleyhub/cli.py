@@ -7,6 +7,7 @@
 """
 
 import argparse
+import json
 import sys
 
 from . import analysis, auth, db, oauth
@@ -45,6 +46,11 @@ def main(argv: list[str] | None = None) -> None:
     st.add_argument("--types", required=True, help='comma separated, e.g. "Jump serve,Jump-float serve"; "" to clear')
     il = sub.add_parser("import-library", help="load a season of the drill library (bundle from scripts/library-bundle.py)")
     il.add_argument("bundle")
+    cal = sub.add_parser("set-calibration", help="where the net is in a match video (for set lines)")
+    cal.add_argument("--match-id", type=int, required=True)
+    cal.add_argument("--left", type=int, required=True, help="x of the left post in the 1280x720 frame")
+    cal.add_argument("--right", type=int, required=True, help="x of the right post")
+    cal.add_argument("--net-y", type=int, required=True, help="y of the net top")
     ic = sub.add_parser("import-clips", help="add clips made outside the hub (manifest from scripts/clip-manifest.py)")
     ic.add_argument("manifest")
     args = ap.parse_args(argv)
@@ -96,6 +102,12 @@ def main(argv: list[str] | None = None) -> None:
     elif args.cmd == "import-library":
         from . import library
         print(library.import_bundle(args.bundle))
+    elif args.cmd == "set-calibration":
+        with db.conn() as conn:
+            row = conn.execute("update video set calibration = %s where match_id = %s returning id",
+                               (json.dumps({"left": args.left, "right": args.right, "net_y": args.net_y}),
+                                args.match_id)).fetchone()
+        print("calibration saved" if row else "no video for that match")
     elif args.cmd == "import-clips":
         from . import clipfiles
         print(clipfiles.import_manifest(args.manifest))

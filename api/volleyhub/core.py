@@ -339,6 +339,8 @@ def _clip_public(row: dict) -> dict:
     out = {k: row[k] for k in ("id", "title", "caption", "description", "tags", "status", "duration_s", "source",
                                "matches", "players", "skills", "created_by", "created_at", "error")
            if row.get(k) not in (None, [], "")}
+    if row.get("analysis"):
+        out["set_flights"] = row["analysis"]
     if row.get("status") == "ready":
         out["url"] = auth.signed_url(f"/media/clips/{row['id']}.mp4")
     return _plain([out])[0]
@@ -351,11 +353,30 @@ def _default_caption(a: dict) -> str:
             f"   {who} - {what}")
 
 
+# The set before an attack: the previous touch of the same team when it is a Set; otherwise the setter on court
+# (rally lineup at the setter's position), flagged as inferred.
+_SET_INFO = """
+    select case when prev.skill = 'Set' then prev.video_time_s end as set_time,
+           coalesce(sp.aliases[1], split_part(sp.full_name, ' ', 1)) as setter,
+           prev.skill is distinct from 'Set' as setter_inferred
+    from (select 1) one
+    left join lateral (select x.skill, x.video_time_s, x.person_id from action x
+                       where x.match_id = a.match_id and x.point_id = a.point_id and x.team_id = a.team_id
+                         and x.seq < a.seq order by x.seq desc limit 1) prev on true
+    left join rally r on r.match_id = a.match_id and r.point_id = a.point_id
+    left join match_player mp on mp.match_id = a.match_id and mp.team_id = a.team_id
+         and mp.shirt_number = case when a.team_id = m.home_team_id then r.home_lineup[r.home_setter_position]
+                                    else r.visiting_lineup[r.visiting_setter_position] end
+    left join person sp on sp.id = case when prev.skill = 'Set' then prev.person_id else mp.person_id end"""
+
+
 def create_clip(user: User, *, action_ids: list[int] | None = None, tag_ids: list[int] | None = None,
                 caption: str | None = None, title: str | None = None, before_s: float = 4.0,
                 after_s: float = 4.0, slow_motion: bool = True,
-                skill_offsets: dict[str, float] | None = None) -> dict:
-    """Queue a clip made of one segment per action/tag. The same request returns the same clip."""
+                skill_offsets: dict[str, float] | None = None, set_lines: bool = False) -> dict:
+    """Queue a clip made of one segment per action/tag. The same request returns the same clip.
+    set_lines: attacks only; each segment runs from before the set to after the attack, and the worker draws
+    the set's flight and times it (setlines.py)."""
     action_ids = list(dict.fromkeys(action_ids or []))
     tag_ids = list(dict.fromkeys(tag_ids or []))
     if not action_ids and not tag_ids:
@@ -375,13 +396,15 @@ def create_clip(user: User, *, action_ids: list[int] | None = None, tag_ids: lis
             select a.id, a.match_id, a.set_number, a.home_score_start as home_score,
                    a.visiting_score_start as visiting_score, h.name as home, v.name as visiting,
                    t.name as team, a.shirt_number, p.full_name as player, a.skill, a.evaluation,
-                   a.evaluation_code, a.video_time_s, vid.storage_key
+                   a.evaluation_code, a.video_time_s, vid.storage_key, vid.calibration, a.team_id,
+                   a.start_zone, set_info.set_time, set_info.setter, set_info.setter_inferred
             from action a
             join match m on m.id = a.match_id
             join team h on h.id = m.home_team_id join team v on v.id = m.visiting_team_id
             join team t on t.id = a.team_id
             left join person p on p.id = a.person_id
             left join video vid on vid.match_id = a.match_id
+            left join lateral ({_SET_INFO}) set_info on true
             where a.id = any(%(ids)s) and {vis}""", params)
         found = {r["id"]: r for r in rows}
         missing = [i for i in action_ids if i not in found]
@@ -392,6 +415,21 @@ def create_clip(user: User, *, action_ids: list[int] | None = None, tag_ids: lis
             if not r["storage_key"] or r["video_time_s"] is None:
                 raise ValueError(f"action {i} has no video")
             t = float(r["video_time_s"]) + offsets.get(r["skill"], 0.0)  # recorded late? shift per skill
+            if set_lines:
+                seg = {"match_id": r["match_id"], "video": r["storage_key"], "caption": caption or _default_caption(r),
+                       "action_id": i}
+                if r["skill"] == "Attack":
+                    ts = (float(r["set_time"]) + offsets.get("Set", 0.0)) if r["set_time"] is not None else t - 1.5
+                    if not 0 <= t - ts <= 4:
+                        ts = t - 1.5   # scout times out of order: trust the attack
+                    seg.update({"start": round(max(0.0, ts - 3.0), 2), "end": round(t + 2.5, 2),
+                                "set_hint": round(ts, 2), "attack_hint": round(t, 2), "zone": r["start_zone"],
+                                "set_number": r["set_number"], "team_id": r["team_id"], "setter": r["setter"],
+                                "setter_inferred": bool(r["setter_inferred"]), "calibration": r["calibration"]})
+                else:
+                    seg.update({"start": round(max(0.0, t - before_s), 2), "end": round(t + after_s, 2)})
+                segments.append(seg)
+                continue
             segments.append({"match_id": r["match_id"], "video": r["storage_key"],
                              "start": round(max(0.0, t - before_s), 2), "end": round(t + after_s, 2),
                              "slowmo": [round(max(0.0, t - 1), 2), round(t + 1, 2)] if slow_motion else None,
@@ -417,6 +455,10 @@ def create_clip(user: User, *, action_ids: list[int] | None = None, tag_ids: lis
                              "caption": caption or f"Set {r['set_number']}   {r['label']}"})
 
     spec = {"version": 1, "segments": segments}
+    if set_lines:
+        if not action_ids or tag_ids:
+            raise ValueError("set_lines works on attack actions (action_ids), not tags")
+        spec["set_lines"] = True
     params_hash = hashlib.sha256(json.dumps(spec, sort_keys=True).encode()).hexdigest()
     with db.conn() as c:
         row = c.execute("select * from clip where params_hash = %s", (params_hash,)).fetchone()

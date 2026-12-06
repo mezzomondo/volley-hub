@@ -10,6 +10,9 @@ dependencies = [
     "mcp>=2.3,<3",
     "duckdb>=1.1",
     "matplotlib>=3.9",
+    "numpy>=1.26",
+    "onnxruntime>=1.19",
+    "opencv-python-headless>=4.10",
 ]
 
 [project.scripts]

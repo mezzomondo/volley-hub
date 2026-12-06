@@ -225,15 +225,22 @@ async def stats(skill: str, group_by: str = "player", player: str | None = None,
 async def create_clip(action_ids: list[int] | None = None, tag_ids: list[int] | None = None,
                       caption: str | None = None, title: str | None = None, before_s: float = 4.0,
                       after_s: float = 4.0, slow_motion: bool = True,
-                      skill_offsets: dict[str, float] | None = None) -> dict:
+                      skill_offsets: dict[str, float] | None = None, set_lines: bool = False) -> dict:
     """Make a video clip: one segment per action or tag, in the given order, from before_s seconds before
     to after_s after each touch. slow_motion plays the 2 s around the touch at half speed, muted.
     Each segment gets a caption (default: set, score, player, skill, evaluation; or your caption).
     skill_offsets shifts each skill's recorded time, e.g. {"Serve": -1.5} if serves were recorded late
     (default: the server's setting). For whole rallies use the serve with a longer after_s.
+    set_lines=True (attack action_ids): the set before each attack is found on the video (ball tracking) and
+    drawn as a thin line with a timer of its flight in tenths of a second; lines stay on screen for the next
+    attacks of the same match (fixed camera), coloured by setter, and the clip ends with a still of all of them
+    with the times. No slow motion; segments run from before the set to after the attack (before_s/after_s
+    ignored). Takes about 10 s per attack to render. When ready, get_clip has set_flights: per attack the setter
+    and flight_s (null when the set was not found on the video).
     Returns the clip with its status; asking again for the same clip returns the existing one."""
     return await _tool(core.create_clip, action_ids=action_ids, tag_ids=tag_ids, caption=caption, title=title,
-                       before_s=before_s, after_s=after_s, slow_motion=slow_motion, skill_offsets=skill_offsets)
+                       before_s=before_s, after_s=after_s, slow_motion=slow_motion, skill_offsets=skill_offsets,
+                       set_lines=set_lines)
 
 
 @mcp.tool()
@@ -432,6 +439,7 @@ class ClipRequest(BaseModel):
     after_s: float = 4.0
     slow_motion: bool = True
     skill_offsets: dict[str, float] | None = None
+    set_lines: bool = False
 
 
 @app.get("/healthz", include_in_schema=False)

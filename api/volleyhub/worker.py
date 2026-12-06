@@ -10,6 +10,8 @@ import tempfile
 import time
 from pathlib import Path
 
+import numpy as np
+
 from . import config, db
 
 log = logging.getLogger("volleyhub.worker")
@@ -75,11 +77,174 @@ def render_segment(seg: dict, out: Path, work: Path) -> None:
     subprocess.run(cmd, check=True, capture_output=True, text=True)
 
 
-def render_clip(clip: dict) -> tuple[str, float]:
+# ------------------------------------------------------------------ set lines
+
+SETTER_COLORS = [(0, 235, 255), (0, 120, 255), (255, 200, 0), (200, 80, 255), (80, 220, 80)]  # BGR
+_patches: dict = {}
+
+
+def _text_patch(text: str, size: int, color=(255, 255, 255), box=True):
+    """Text rendered once with DejaVu (any language), as an opaque BGR patch."""
+    key = (text, size, color, box)
+    if key not in _patches:
+        from PIL import Image, ImageDraw, ImageFont
+        font = ImageFont.truetype(config.FONT_FILE, size)
+        x0, y0, x1, y1 = font.getbbox(text)
+        pad = 10 if box else 2
+        img = Image.new("RGB", (x1 - x0 + 2 * pad, y1 - y0 + 2 * pad), (20, 20, 20) if box else (0, 0, 0))
+        ImageDraw.Draw(img).text((pad - x0, pad - y0), text, font=font, fill=color[::-1])
+        _patches[key] = np.asarray(img)[:, :, ::-1].copy()
+    return _patches[key]
+
+
+def _paste(frame, patch, x, y):
+    h, w = patch.shape[:2]
+    h, w = min(h, frame.shape[0] - y), min(w, frame.shape[1] - x)
+    if h > 0 and w > 0:
+        frame[y:y + h, x:x + w] = patch[:h, :w]
+
+
+def _read(cap, start: float, end: float, fps: float):
+    import cv2
+    cap.set(cv2.CAP_PROP_POS_FRAMES, round(start * fps))
+    for _ in range(max(1, round((end - start) * fps))):
+        ok, img = cap.read()
+        if not ok:
+            return
+        if img.shape[1] != W or img.shape[0] != H:
+            img = cv2.resize(img, (W, H))
+        yield img
+
+
+def render_set_lines(spec: dict, final: Path, work: Path) -> list[dict]:
+    """Attack clips with the set's flight drawn on the video and timed (see setlines.py)."""
+    import cv2
+    from . import setlines
+
+    segs = spec["segments"]
+    caps: dict[str, cv2.VideoCapture] = {}
+
+    def cap_for(seg):
+        if seg["video"] not in caps:
+            src = config.VIDEO_DIR / seg["video"]
+            if not src.is_file():
+                raise FileNotFoundError(f"video not found: {seg['video']}")
+            caps[seg["video"]] = cv2.VideoCapture(str(src))
+        c = caps[seg["video"]]
+        return c, c.get(cv2.CAP_PROP_FPS) or FPS
+
+    # pass 1: track the ball, candidate sets for either side of the net
+    for seg in segs:
+        if seg.get("attack_hint") is None:
+            continue
+        cap, fps = cap_for(seg)
+        small = [setlines.small_frame(img) for img in _read(cap, seg["start"], seg["end"], fps)]
+        pieces = setlines.flights(setlines.track(small, W, H))
+        cal = seg.get("calibration") or setlines.DEFAULT_CALIBRATION
+        seg["_cand"] = {side: setlines.find_set(pieces, seg["set_hint"] - seg["start"],
+                                                seg["attack_hint"] - seg["start"], seg.get("zone"), side, cal)
+                        for side in ("near", "far")}
+    # which side of the net each team played in each set: the side that explains more of its attacks
+    votes: dict = {}
+    for seg in segs:
+        for side, c in seg.get("_cand", {}).items():
+            v = votes.setdefault((seg["match_id"], seg.get("set_number"), seg.get("team_id")), {"near": [0, 0], "far": [0, 0]})
+            if c:
+                v[side][0] += 1
+                v[side][1] += c["score"]
+    side_of = {k: max(v, key=lambda s: tuple(v[s])) for k, v in votes.items()}
+
+    # pass 2: draw
+    colors: dict[str, tuple] = {}
+    raw = work / "raw.mp4"
+    out = cv2.VideoWriter(str(raw), cv2.VideoWriter_fourcc(*"mp4v"), FPS, (W, H))
+    results, past, group, last = [], [], [], None
+
+    def closing_still():
+        if last is None or len([r for r in group if r.get("flight_s")]) < 2:
+            return
+        img = cv2.addWeighted(last, 0.7, np.zeros_like(last), 0.3, 0)
+        for line, color in past:
+            cv2.polylines(img, [line], False, color, 1, cv2.LINE_AA)
+            cv2.circle(img, tuple(line[0]), 2, color, -1, cv2.LINE_AA)
+            cv2.circle(img, tuple(line[-1]), 2, color, -1, cv2.LINE_AA)
+        done = [r for r in group if r.get("flight_s")]
+        fl = [r["flight_s"] for r in done]
+        _paste(img, _text_patch(f"{len(fl)} sets, mean flight {np.mean(fl):.1f} s (min {min(fl):.1f}, "
+                                f"max {max(fl):.1f})", 26), 20, 20)
+        y = 70
+        for name in dict.fromkeys(r["setter"] for r in done if r.get("setter")):
+            f = [r["flight_s"] for r in done if r.get("setter") == name]
+            _paste(img, _text_patch(f"{name}: {len(f)} sets, mean {np.mean(f):.1f} s", 22, colors[name]), 20, y)
+            y += 44
+        y = max(y + 10, H - 30 - 26 * len(done) - (24 if any(r.get("setter_inferred") for r in done) else 0))
+        for r in done:
+            star = "*" if r.get("setter_inferred") else ""
+            _paste(img, _text_patch(f"{r['flight_s']:.1f} s  {r['caption']}  ({r.get('setter') or '?'}{star})",
+                                    17, colors.get(r.get("setter"), (255, 255, 255))), 20, y)
+            y += 26
+        if any(r.get("setter_inferred") for r in done):
+            _paste(img, _text_patch("* set not scouted: the setter on court", 15), 20, y)
+        for _ in range(int(FPS * 5)):
+            out.write(img)
+
+    for i, seg in enumerate(segs):
+        if i and seg["match_id"] != segs[i - 1]["match_id"]:   # another camera: start the picture again
+            closing_still()
+            past, group = [], []
+        cap, fps = cap_for(seg)
+        cand = seg.get("_cand") or {}
+        s = cand.get(side_of.get((seg["match_id"], seg.get("set_number"), seg.get("team_id")), "near"))
+        setter = seg.get("setter")
+        color = colors.setdefault(setter, SETTER_COLORS[len(colors) % len(SETTER_COLORS)]) if setter else SETTER_COLORS[0]
+        caption = seg.get("caption") or ""
+        label = f"{caption}   set by {setter}{'*' if seg.get('setter_inferred') else ''}" if setter else caption
+        r = {"action_id": seg.get("action_id"), "caption": caption, "setter": setter,
+             "setter_inferred": seg.get("setter_inferred") or None,
+             "flight_s": round(s["t_attack"] - s["t_set"], 2) if s else None}
+        if seg.get("attack_hint") is not None:
+            results.append(r)
+            group.append(r)
+        for k, img in enumerate(_read(cap, seg["start"], seg["end"], fps)):
+            t = k / fps
+            last = img.copy()   # the closing still starts from a clean frame
+            for line, c in past:
+                cv2.polylines(img, [line], False, c, 1, cv2.LINE_AA)
+            if s and t >= s["t_set"]:
+                line = setlines.polyline(s, t)
+                cv2.polylines(img, [line], False, color, 2, cv2.LINE_AA)
+                cv2.circle(img, tuple(line[0]), 2, color, -1, cv2.LINE_AA)
+                if t >= s["t_attack"]:
+                    cv2.circle(img, tuple(line[-1]), 2, color, -1, cv2.LINE_AA)
+            if s:
+                shown = 0.0 if t < s["t_set"] else min(t, s["t_attack"]) - s["t_set"]
+                _paste(img, _text_patch(f"set flight {shown:.1f} s", 34, color if t >= s["t_set"] else (255, 255, 255)),
+                       20, 20)
+            elif seg.get("attack_hint") is not None:
+                _paste(img, _text_patch("set not found on video", 24), 20, 20)
+            _paste(img, _text_patch(label, 22), 20, H - 62)
+            out.write(img)
+        if s:
+            past.append((setlines.polyline(s), color))
+    closing_still()
+    out.release()
+    for c in caps.values():
+        c.release()
+    subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", str(raw), "-c:v", "libx264", "-preset",
+                    "veryfast", "-crf", "21", "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(final)],
+                   check=True, capture_output=True, text=True)
+    return results
+
+
+def render_clip(clip: dict) -> tuple[str, float, list | None]:
     spec = clip["spec"] if isinstance(clip["spec"], dict) else json.loads(clip["spec"])
     config.CLIP_DIR.mkdir(parents=True, exist_ok=True)
     name = f"{clip['id']:06d}.mp4"
     final = config.CLIP_DIR / name
+    if spec.get("set_lines"):
+        with tempfile.TemporaryDirectory() as tmp:
+            analysis = render_set_lines(spec, final, Path(tmp))
+        return name, _duration(final), analysis
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
         parts = []
@@ -95,7 +260,7 @@ def render_clip(clip: dict) -> tuple[str, float]:
             subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "concat", "-safe", "0",
                             "-i", str(listing), "-c", "copy", "-movflags", "+faststart", str(final)],
                            check=True, capture_output=True, text=True)
-    return name, _duration(final)
+    return name, _duration(final), None
 
 
 def fill_video_durations() -> None:
@@ -142,10 +307,12 @@ def main() -> None:
             continue
         log.info("rendering clip %s (%d segments)", clip["id"], len(clip["spec"]["segments"]))
         try:
-            name, duration = render_clip(clip)
+            name, duration, analysis = render_clip(clip)
             with db.conn() as c:
-                c.execute("update clip set status = 'ready', storage_key = %s, duration_s = %s, error = null "
-                          "where id = %s", (name, round(duration, 2), clip["id"]))
+                c.execute("update clip set status = 'ready', storage_key = %s, duration_s = %s, error = null, "
+                          "analysis = %s where id = %s",
+                          (name, round(duration, 2), json.dumps(analysis) if analysis is not None else None,
+                           clip["id"]))
             log.info("clip %s ready (%.1f s)", clip["id"], duration)
         except Exception as e:  # noqa: BLE001 - record any failure on the clip
             detail = getattr(e, "stderr", None) or str(e)

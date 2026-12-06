@@ -72,6 +72,17 @@ python3 -I scripts/clip-manifest.py ~/Documents/Onyx/2026-27 > clips.json   # pa
 scripts/vh clips clips.json            # upload and import; again after editing = update, no duplicates
 ```
 
+Set lines: `create_clip` with `set_lines: true` (attack actions) finds the ball on the video
+(`api/volleyhub/setlines.py`, model in `api/volleyhub/models/`), draws each set's flight with a timer in tenths,
+keeps the lines on screen, colours them by setter and ends with a still of all of them; `get_clip` then lists
+`set_flights`. It needs the net position in the frame; the default fits the Onyx home hall. For another camera:
+
+```sh
+scripts/vh admin set-calibration --match-id 7 --left 215 --right 745 --net-y 250   # posts' x, net top y (1280x720)
+```
+
+Setter names in the clip are the person's first alias, else the first name.
+
 Other admin commands:
 
 ```sh

@@ -38,6 +38,11 @@ scripts/vh squad --team "Onyx NVL" --season 2026-27 --dv-names "Onyx,Onyx London
 # a match: scout + video (transcoded to 720p H.264 on your Mac, then uploaded)
 scripts/vh publish --team "Onyx NVL" --dvw 2026-11-22_Onyx_Wessex.dvw --video Onyx_Wessex_2026-11-22.MOV
 
+# part of the video unusable for clips (camera knocked over...): the stats stay, create_clip skips those actions
+scripts/vh publish --team "Onyx NVL" --dvw match.dvw --video match.MOV --no-clips-set 3 \
+    --no-clips-note "set 3: tripod hit by the ball"
+scripts/vh admin no-clips --match-id 5 --from-s 3150 --note "..."     # or by video seconds; --clear to undo
+
 # people
 scripts/vh user create-user --name "Casey Hudson" --role player --team "Onyx NVL"
 scripts/vh user create-user --name "Club Chair" --role staff

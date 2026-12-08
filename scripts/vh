@@ -3,6 +3,7 @@
 # (no SSH). Needs: aws CLI (profile in VH_AWS_PROFILE, default "volley-hub"), terraform, ffmpeg.
 #
 #   vh publish --team "Onyx NVL" --dvw match.dvw [--video match.MOV] [--archive-original] [--no-transcode]
+#              [--no-clips-set 3 --no-clips-note "set 3: tripod hit by the ball"]   (stats stay, no clips there)
 #   vh squad   --team "Onyx NVL" --season 2026-27 players.csv [--dv-names "Onyx,Onyx London"] [--gender men] [--league "..."]
 #   vh user    create-user --name "Casey Hudson" --role player --team "Onyx NVL"
 #   vh user    list-users | revoke --name ... | rotate-token --name ...
@@ -53,9 +54,10 @@ remote() {  # run a command on the server and print its output
 cmd=${1:-help}; shift || true
 case $cmd in
   publish)
-    team= dvw= video= archive=0 transcode=1
+    team= dvw= video= archive=0 transcode=1 nc_set= nc_note=
     while [ $# -gt 0 ]; do case $1 in
       --team) team=$2; shift 2 ;; --dvw) dvw=$2; shift 2 ;; --video) video=$2; shift 2 ;;
+      --no-clips-set) nc_set=$2; shift 2 ;; --no-clips-note) nc_note=$2; shift 2 ;;
       --archive-original) archive=1; shift ;; --no-transcode) transcode=0; shift ;;
       *) echo "unknown option $1" >&2; exit 2 ;; esac; done
     [ -n "$team" ] && [ -f "$dvw" ] || { echo "need --team and an existing --dvw" >&2; exit 2; }
@@ -82,7 +84,13 @@ case $cmd in
         aws s3 cp "$video" "s3://$BUCKET/originals/$(slug "$team")/$(basename "$video")" --storage-class DEEP_ARCHIVE
       fi
     fi
-    remote "/opt/volley-hub/deploy/bin/ingest-match.sh $(q "$team") $(q "$dvw_key") $(q "$video_key")"
+    result=$(remote "/opt/volley-hub/deploy/bin/ingest-match.sh $(q "$team") $(q "$dvw_key") $(q "$video_key")")
+    echo "$result"
+    if [ -n "$nc_set" ]; then   # part of the video unusable for clips (the stats stay)
+      match_id=$(echo "$result" | sed -n 's/^match \([0-9][0-9]*\):.*/\1/p' | head -1)
+      [ -n "$match_id" ] || { echo "match id not found in the ingest output: run vh admin no-clips by hand" >&2; exit 1; }
+      remote "/opt/volley-hub/deploy/bin/admin.sh no-clips --match-id $match_id --set $(q "$nc_set") --note $(q "${nc_note:-set $nc_set: video not usable for clips}")"
+    fi
     ;;
   squad)
     csv= rest=()

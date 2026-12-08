@@ -60,7 +60,9 @@ def list_matches(user: User, team: str | None = None) -> list[dict]:
     rows = db.fetch_all(f"""
         select m.id, m.played_on, m.competition, h.name as home, v.name as visiting,
                m.home_sets, m.visiting_sets, m.set_scores,
-               exists (select 1 from video where match_id = m.id) as has_video
+               exists (select 1 from video where match_id = m.id) as has_video,
+               (select string_agg(r ->> 'note', '; ') from video vv, jsonb_array_elements(vv.no_clips) r
+                 where vv.match_id = m.id) as no_clips
         from match m join team h on h.id = m.home_team_id join team v on v.id = m.visiting_team_id
         where {' and '.join(where)}
         order by m.played_on""", params)
@@ -370,6 +372,27 @@ _SET_INFO = """
     left join person sp on sp.id = case when prev.skill = 'Set' then prev.person_id else mp.person_id end"""
 
 
+def _drop_no_clip(segments: list[dict]) -> tuple[list[dict], list[dict], list[int]]:
+    """Leave out segments that overlap a part of the video marked unusable (video.no_clips)."""
+    ids = sorted({x["match_id"] for x in segments})
+    ranges: dict[int, list] = {}
+    for r in db.fetch_all("select match_id, no_clips from video where match_id = any(%s)", (ids,)):
+        ranges.setdefault(r["match_id"], []).extend(r["no_clips"] or [])
+    keep, skipped = [], []
+    for x in segments:
+        bad = next((g for g in ranges.get(x["match_id"], [])
+                    if x["start"] < float(g["to_s"]) and x["end"] > float(g["from_s"])), None)
+        if bad:
+            item = {"action_id": x.get("action_id") or x.get("_aid"), "tag_id": x.get("_tid"),
+                    "reason": bad.get("note") or "video not usable here"}
+            skipped.append({k: v for k, v in item.items() if v is not None})
+        else:
+            keep.append(x)
+    kept_ids = [x.get("action_id") or x.get("_aid") for x in keep]
+    keep = [{k: v for k, v in x.items() if k not in ("_aid", "_tid")} for x in keep]   # not part of the hash
+    return keep, skipped, [i for i in kept_ids if i]
+
+
 def create_clip(user: User, *, action_ids: list[int] | None = None, tag_ids: list[int] | None = None,
                 caption: str | None = None, title: str | None = None, before_s: float = 4.0,
                 after_s: float = 4.0, slow_motion: bool = True,
@@ -434,7 +457,7 @@ def create_clip(user: User, *, action_ids: list[int] | None = None, tag_ids: lis
             segments.append({"match_id": r["match_id"], "video": r["storage_key"],
                              "start": round(max(0.0, t - before_s), 2), "end": round(t + after_s, 2),
                              "slowmo": [round(max(0.0, t - 1), 2), round(t + 1, 2)] if slow_motion else None,
-                             "caption": caption or _default_caption(r)})
+                             "caption": caption or _default_caption(r), "_aid": i})
     if tag_ids:
         params["tag_ids"] = tag_ids
         rows = db.fetch_all(f"""
@@ -453,8 +476,11 @@ def create_clip(user: User, *, action_ids: list[int] | None = None, tag_ids: lis
             segments.append({"match_id": r["match_id"], "video": r["storage_key"],
                              "start": round(max(0.0, t - before_s), 2), "end": round(t + after_s, 2),
                              "slowmo": [round(max(0.0, t - 1), 2), round(t + 1, 2)] if slow_motion else None,
-                             "caption": caption or f"Set {r['set_number']}   {r['label']}"})
+                             "caption": caption or f"Set {r['set_number']}   {r['label']}", "_tid": i})
 
+    segments, skipped, kept_actions = _drop_no_clip(segments)
+    if not segments:
+        raise ValueError("no usable video for these actions: " + "; ".join(sorted({x["reason"] for x in skipped})))
     spec = {"version": 1, "segments": segments}
     if set_lines:
         if not action_ids or tag_ids:
@@ -476,8 +502,11 @@ def create_clip(user: User, *, action_ids: list[int] | None = None, tag_ids: lis
                  sorted({s["match_id"] for s in segments}))).fetchone()
             if action_ids:
                 c.execute("insert into clip_action (clip_id, action_id) select %s, unnest(%s::bigint[])",
-                          (row["id"], action_ids))
-    return _clip_public(row)
+                          (row["id"], kept_actions))
+    out = _clip_public(row)
+    if skipped:
+        out["skipped"] = skipped
+    return out
 
 
 def _visible_match_ids(user: User) -> list[int]:

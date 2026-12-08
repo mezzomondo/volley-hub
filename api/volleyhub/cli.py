@@ -53,6 +53,13 @@ def main(argv: list[str] | None = None) -> None:
     cal.add_argument("--net-y", type=int, required=True, help="y of the net top")
     cal.add_argument("--left-base", type=int, required=True, help="y of the left post's base (floor)")
     cal.add_argument("--right-base", type=int, required=True, help="y of the right post's base (floor)")
+    nc = sub.add_parser("no-clips", help="mark part of a match video as unusable for clips (stats stay)")
+    nc.add_argument("--match-id", type=int, required=True)
+    nc.add_argument("--set", type=int, help="the whole set (from its first rally to its last)")
+    nc.add_argument("--from-s", type=float, help="video seconds (alternative to --set)")
+    nc.add_argument("--to-s", type=float, help="video seconds; default: end of the video")
+    nc.add_argument("--note", help='why, e.g. "set 3: tripod hit by the ball"')
+    nc.add_argument("--clear", action="store_true", help="remove all ranges of this match")
     ic = sub.add_parser("import-clips", help="add clips made outside the hub (manifest from scripts/clip-manifest.py)")
     ic.add_argument("manifest")
     args = ap.parse_args(argv)
@@ -111,6 +118,28 @@ def main(argv: list[str] | None = None) -> None:
                                            "left_base": args.left_base, "right_base": args.right_base}),
                                 args.match_id)).fetchone()
         print("calibration saved" if row else "no video for that match")
+    elif args.cmd == "no-clips":
+        with db.conn() as conn:
+            if args.clear:
+                conn.execute("update video set no_clips = '[]' where match_id = %s", (args.match_id,))
+                print("cleared")
+                return
+            if args.set is not None:
+                r = conn.execute("""select min(video_start_s) - 5 as a, max(video_end_s) + 5 as b from rally
+                                    where match_id = %s and set_number = %s""", (args.match_id, args.set)).fetchone()
+                if r["a"] is None:
+                    sys.exit(f"no rallies with video times in set {args.set}")
+                start, end = float(r["a"]), float(r["b"])
+            elif args.from_s is not None:
+                start, end = args.from_s, args.to_s if args.to_s is not None else 1e9
+            else:
+                sys.exit("give --set or --from-s")
+            note = args.note or (f"set {args.set}: video not usable for clips" if args.set else "video not usable for clips")
+            row = conn.execute("""update video set no_clips = no_clips || %s::jsonb where match_id = %s
+                                  returning no_clips""",
+                               (json.dumps([{"from_s": round(start, 1), "to_s": round(end, 1), "note": note}]),
+                                args.match_id)).fetchone()
+        print(f"no clips from {start:.0f} s to {end:.0f} s ({note})" if row else "no video for that match")
     elif args.cmd == "import-clips":
         from . import clipfiles
         print(clipfiles.import_manifest(args.manifest))

@@ -136,7 +136,8 @@ async def _tool(fn, **kwargs):
 
 @mcp.tool()
 async def list_matches(team: str | None = None) -> list[dict]:
-    """Matches you can see, oldest first. Optional team name filter (partial match)."""
+    """Matches you can see, oldest first. Optional team name filter (partial match). no_clips, when present,
+    says which part of the video cannot be used for clips (e.g. camera knocked over): the stats are fine."""
     return await _tool(core.list_matches, team=team)
 
 
@@ -239,6 +240,8 @@ async def create_clip(action_ids: list[int] | None = None, tag_ids: list[int] | 
     No slow motion; segments run from before the set to after the attack (before_s/after_s
     ignored). Takes about 10 s per attack to render. When ready, get_clip has set_flights: per attack the setter
     and flight_s (null when the set was not found on the video).
+    Actions in a part of the video marked unusable (list_matches no_clips) are left out and listed in
+    skipped with the reason; tell the user.
     Returns the clip with its status; asking again for the same clip returns the existing one."""
     return await _tool(core.create_clip, action_ids=action_ids, tag_ids=tag_ids, caption=caption, title=title,
                        before_s=before_s, after_s=after_s, slow_motion=slow_motion, skill_offsets=skill_offsets,

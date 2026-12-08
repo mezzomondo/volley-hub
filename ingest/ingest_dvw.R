@@ -66,7 +66,8 @@ invisible(dbWithTransaction(con, {
                          list(played_on, home_id, visiting_id))
   if (nrow(existing)) {
     match_id <- existing$id
-    for (tbl in c("tag", "action", "rally", "match_player", "video")) {
+    # the video row is kept (net calibration, no-clip ranges set by hand) and updated below
+    for (tbl in c("tag", "action", "rally", "match_player")) {
       dbExecute(con, sprintf("delete from %s where match_id = $1", tbl), list(match_id))
     }
     dbExecute(con, "
@@ -215,14 +216,20 @@ invisible(dbWithTransaction(con, {
   }
 
   # Video reference (file name only: the video store decides where it lives).
-  if (!is.null(args[["video-key"]])) {
-    dbAppendTable(con, "video", data.frame(match_id = match_id, camera = "Camera0", storage_key = args[["video-key"]]))
+  videos <- if (!is.null(args[["video-key"]])) {
+    data.frame(camera = "Camera0", storage_key = args[["video-key"]])
   } else if (!is.null(meta$video) && nrow(meta$video)) {
-    dbAppendTable(con, "video", data.frame(
-      match_id = match_id,
-      camera = meta$video$camera,
-      storage_key = basename(meta$video$file)
-    ))
+    data.frame(camera = meta$video$camera, storage_key = basename(meta$video$file))
+  } else {
+    data.frame(camera = character(), storage_key = character())
+  }
+  dbExecute(con, "delete from video where match_id = $1 and not (camera = any($2::text[]))",
+            list(match_id, pg_array(videos$camera)))
+  for (i in seq_len(nrow(videos))) {
+    dbExecute(con, "
+      insert into video (match_id, camera, storage_key) values ($1, $2, $3)
+      on conflict (match_id, camera) do update set storage_key = excluded.storage_key",
+      list(match_id, videos$camera[i], videos$storage_key[i]))
   }
 
   counts <- dbGetQuery(con, "

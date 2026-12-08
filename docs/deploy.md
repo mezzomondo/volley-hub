@@ -89,6 +89,10 @@ scripts/vh admin set-calibration --match-id 7 --left 215 --right 745 --net-y 250
 # posts' x, net top y, posts' base y (floor line under the net), in the 1280x720 frame
 ```
 
+From an AI, staff calibrate without the terminal: "calibrate the net of match N" → `video_frame` (a frame with a
+pixel ruler, `zoom` on each post) and `set_calibration`; the current calibration is drawn in magenta to check it.
+The camera is never in the same place: do it after each new match.
+
 Setter names in the clip are the person's first alias, else the first name.
 
 Other admin commands:

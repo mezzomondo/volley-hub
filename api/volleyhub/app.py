@@ -16,7 +16,7 @@ from pydantic import BaseModel, Field
 
 import time
 
-from . import analysis, auth, config, core, db, drawing, library, log, migrate, oauth, reports, usage, usage
+from . import analysis, auth, calibration, config, core, db, drawing, library, log, migrate, oauth, reports, usage
 from .auth import User
 
 # ------------------------------------------------------------------ auth plumbing
@@ -398,6 +398,27 @@ async def get_session(session_id: int, diagrams: int = 0) -> list:
 async def draw_drill(spec: dict) -> list:
     result = await _tool(drawing.draw_drill, spec=spec)
     return [result, Image(path=drawing.drawing_path(result["file"]))]
+
+
+@mcp.tool(description=(
+    "Staff: a frame of a match video with a pixel ruler (red x, blue y), to calibrate the net for set lines "
+    "(create_clip set_lines). t in video seconds, or set_number for a frame mid-set. zoom=[x0,y0,x1,y1] "
+    "enlarges a region with a finer ruler: zoom on each post (top of the net down to the floor) to read the "
+    "numbers precisely. The current calibration, if any, is drawn in magenta. Do it after each new match: the "
+    "camera is never in the same place. " + calibration.HELP))
+async def video_frame(match_id: int, t: float | None = None, set_number: int | None = None,
+                      zoom: list[int] | None = None, show_calibration: bool = True) -> list:
+    result = await _tool(calibration.video_frame, match_id=match_id, t=t, set_number=set_number, zoom=zoom,
+                         show_calibration=show_calibration)
+    return [result, Image(path=calibration.frame_path(result["file"]))]
+
+
+@mcp.tool(description="Staff: save the net calibration of a match video (read it with video_frame first). "
+          + calibration.HELP + " Then call video_frame again to check the magenta lines sit on the posts, the net "
+          "top and the floor.")
+async def set_calibration(match_id: int, left: int, right: int, net_y: int, left_base: int, right_base: int) -> dict:
+    return await _tool(calibration.set_calibration, match_id=match_id, left=left, right=right, net_y=net_y,
+                       left_base=left_base, right_base=right_base)
 
 
 @mcp.tool()

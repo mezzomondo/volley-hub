@@ -111,6 +111,59 @@ def video_frame(user: User, match_id: int, t: float | None = None, set_number: i
                       "set_calibration. " + HELP}
 
 
+def video_frames(user: User, match_id: int, t: float, before: int = 3, after: int = 3, step: int = 1,
+                 crop: list[int] | None = None) -> dict:
+    """Consecutive frames around video second t (each labelled with its exact time), optionally a crop of each
+    enlarged: to pick the exact frame of a touch (e.g. crop on the setter's hands) or find a player."""
+    _require_staff(user)
+    import cv2
+    v = _video(match_id)
+    before, after, step = max(0, min(int(before), 11)), max(0, min(int(after), 11)), max(1, min(int(step), 15))
+    if before + after + 1 > 12:
+        raise ValueError("at most 12 frames: lower before/after")
+    cap = cv2.VideoCapture(str(config.VIDEO_DIR / v["storage_key"]))
+    fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+    f_mid = round(float(t) * fps)
+    frames = list(range(f_mid - before * step, f_mid + after * step + 1, step))
+    cap.set(cv2.CAP_PROP_POS_FRAMES, max(0, frames[0]))
+    want, tiles, times = set(frames), [], []
+    f = max(0, frames[0])
+    while f <= frames[-1]:
+        ok, img = cap.read()
+        if not ok:
+            break
+        if f in want:
+            img = cv2.resize(img, (W, H)) if img.shape[:2] != (H, W) else img
+            if crop:
+                if len(crop) != 4:
+                    raise ValueError("crop is [x0, y0, x1, y1] in frame pixels")
+                x0, y0, x1, y1 = [int(np.clip(z, 0, m)) for z, m in zip(crop, (W, H, W, H))]
+                img = img[y0:y1, x0:x1]
+            tile_w = 420 if crop else 480
+            tile = cv2.resize(img, (tile_w, max(1, int(img.shape[0] * tile_w / img.shape[1]))),
+                              interpolation=cv2.INTER_CUBIC)
+            label = f"{f / fps:.2f}s ({f - f_mid:+d})"
+            cv2.rectangle(tile, (0, 0), (len(label) * 11 + 10, 24), (20, 20, 20), -1)
+            cv2.putText(tile, label, (5, 17), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 230, 255), 1, cv2.LINE_AA)
+            tiles.append(tile)
+            times.append(round(f / fps, 3))
+        f += 1
+    cap.release()
+    if not tiles:
+        raise ValueError(f"no frames at {t} s")
+    h = max(x.shape[0] for x in tiles)
+    tiles = [np.vstack([x, np.zeros((h - x.shape[0], x.shape[1], 3), np.uint8)]) for x in tiles]
+    while len(tiles) % 4:
+        tiles.append(np.zeros_like(tiles[0]))
+    sheet = np.vstack([np.hstack(tiles[i:i + 4]) for i in range(0, len(tiles), 4)])
+    name = "frames-" + hashlib.sha256(json.dumps([match_id, round(float(t), 3), before, after, step, crop,
+                                                  v["storage_key"]]).encode()).hexdigest()[:24] + ".jpg"
+    path = config.DRAWING_DIR / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    cv2.imwrite(str(path), sheet, [cv2.IMWRITE_JPEG_QUALITY, 88])
+    return {"match_id": match_id, "frames_s": times, "file": name, "url": auth.signed_url(f"/media/drawings/{name}")}
+
+
 def set_calibration(user: User, match_id: int, left: int, right: int, net_y: int, left_base: int,
                     right_base: int) -> dict:
     _require_staff(user)

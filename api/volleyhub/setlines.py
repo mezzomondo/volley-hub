@@ -24,7 +24,7 @@ from pathlib import Path
 
 import numpy as np
 
-FPS = 30.0
+FPS = 30.0   # frame rate of the video being analysed: the worker sets it per video (cameras record 24-60)
 MODEL = Path(__file__).with_name("models") / "ball.onnx"
 IN_W, IN_H, SEQ = 512, 288, 9
 # Onyx home hall, camera in the corner (Wessex match)
@@ -398,3 +398,20 @@ def hand_at_ball(frame: np.ndarray, ball: tuple[float, float], cal: dict) -> boo
                 and abs(b[3] - _floor_y((b[0] + b[2]) / 2, cal)) <= 0.8 * h):
             return True
     return False
+
+
+def person_near(frame: np.ndarray, xy) -> np.ndarray | None:
+    """Box of the player nearest to a point given by whoever checked the frame (within about a body height)."""
+    global _people
+    if not PERSON_MODEL.is_file():
+        return None
+    if _people is None:
+        _people = People()
+    x, y = float(xy[0]), float(xy[1])
+    best = None
+    for b in _people(frame):
+        h = b[3] - b[1]
+        d = np.hypot((b[0] + b[2]) / 2 - x, (b[1] + b[3]) / 2 - y)
+        if d <= 0.8 * h and (best is None or d < best[0]):
+            best = (d, b[:4])
+    return best[1] if best else None

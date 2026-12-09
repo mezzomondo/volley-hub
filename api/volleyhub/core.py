@@ -381,11 +381,13 @@ def _drop_no_clip(segments: list[dict], set_lines: bool = False) -> tuple[list[d
     for r in db.fetch_all("select match_id, no_clips, set_lines_off from video where match_id = any(%s)", (ids,)):
         ranges.setdefault(r["match_id"], []).extend(r["no_clips"] or [])
         if set_lines and r["set_lines_off"]:
-            ranges[r["match_id"]].append({"from_s": 0, "to_s": 1e9,
-                                          "note": "no set lines for this match: " + r["set_lines_off"]})
+            ranges[r["match_id"]].append({"from_s": 0, "to_s": 1e9, "lines_off": True,
+                                          "note": "no set lines for this match: " + r["set_lines_off"]
+                                                  + " (give set_checks to use touches checked on the frames)"})
     keep, skipped = [], []
     for x in segments:
         bad = next((g for g in ranges.get(x["match_id"], [])
+                    if not (g.get("lines_off") and (x.get("check") or {}).get("set_s") is not None)
                     if x["start"] < float(g["to_s"]) and x["end"] > float(g["from_s"])), None)
         if bad:
             item = {"action_id": x.get("action_id") or x.get("_aid"), "tag_id": x.get("_tid"),
@@ -402,12 +404,23 @@ def create_clip(user: User, *, action_ids: list[int] | None = None, tag_ids: lis
                 caption: str | None = None, title: str | None = None, before_s: float = 4.0,
                 after_s: float = 4.0, slow_motion: bool = True,
                 skill_offsets: dict[str, float] | None = None, set_lines: bool = False,
-                set_freeze_s: float = 3.0) -> dict:
+                set_freeze_s: float = 3.0, set_checks: dict | None = None) -> dict:
     """Queue a clip made of one segment per action/tag. The same request returns the same clip.
     set_lines: attacks only; each segment runs from before the set to after the attack, and the worker draws
     the set's flight and times it (setlines.py)."""
     action_ids = list(dict.fromkeys(action_ids or []))
     tag_ids = list(dict.fromkeys(tag_ids or []))
+    checks = {}
+    for k, v in (set_checks or {}).items():   # touches checked on the frames (video seconds), per action
+        if not isinstance(v, dict):
+            raise ValueError("set_checks: {action_id: {set_s, attack_s?, attacker_xy?}}")
+        c = {"set_s": float(v["set_s"])} if v.get("set_s") is not None else {}
+        if v.get("attack_s") is not None:
+            c["attack_s"] = float(v["attack_s"])
+        if v.get("attacker_xy") is not None:
+            c["attacker_xy"] = [float(v["attacker_xy"][0]), float(v["attacker_xy"][1])]
+        if c:
+            checks[int(k)] = c
     if not action_ids and not tag_ids:
         raise ValueError("give action_ids and/or tag_ids")
     if len(action_ids) + len(tag_ids) > 60:
@@ -451,6 +464,11 @@ def create_clip(user: User, *, action_ids: list[int] | None = None, tag_ids: lis
                     ts = (float(r["set_time"]) + offsets.get("Set", 0.0)) if r["set_time"] is not None else t - 1.5
                     if not 0 <= t - ts <= 4:
                         ts = t - 1.5   # scout times out of order: trust the attack
+                    chk = checks.get(i)
+                    if chk:   # checked by eye: these win
+                        seg["check"] = chk
+                        ts = chk.get("set_s", ts)
+                        t = chk.get("attack_s", t)
                     seg.update({"start": round(max(0.0, ts - 3.0), 2), "end": round(t + 2.5, 2),
                                 "set_hint": round(ts, 2), "attack_hint": round(t, 2), "zone": r["start_zone"],
                                 "set_number": r["set_number"], "team_id": r["team_id"], "setter": r["setter"],

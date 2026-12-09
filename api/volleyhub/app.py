@@ -228,7 +228,7 @@ async def create_clip(action_ids: list[int] | None = None, tag_ids: list[int] | 
                       caption: str | None = None, title: str | None = None, before_s: float = 4.0,
                       after_s: float = 4.0, slow_motion: bool = True,
                       skill_offsets: dict[str, float] | None = None, set_lines: bool = False,
-                      set_freeze_s: float = 3.0) -> dict:
+                      set_freeze_s: float = 3.0, set_checks: dict[str, dict] | None = None) -> dict:
     """Make a video clip: one segment per action or tag, in the given order, from before_s seconds before
     to after_s after each touch. slow_motion plays the 2 s around the touch at half speed, muted.
     Each segment gets a caption (default: set, score, player, skill, evaluation; or your caption).
@@ -241,12 +241,17 @@ async def create_clip(action_ids: list[int] | None = None, tag_ids: list[int] | 
     No slow motion; segments run from before the set to after the attack (before_s/after_s
     ignored). Takes about 10 s per attack to render. When ready, get_clip has set_flights: per attack the setter
     and flight_s (null when the set was not found on the video).
+    set_checks: the automatic touches are proposals. Check them on the frames (video_frames, crop on the
+    setter's hands: the set contact is the last frame with the ball in the hands) and pass what you saw, per
+    action id: {"set_s": video seconds of the set contact, "attack_s": of the attack contact (optional),
+    "attacker_xy": [x, y] of the attacker at the set contact (optional, for the zoom)}. Checked values win;
+    they also work on matches marked set_lines_off. The freeze then says "set contact (checked)".
     Actions in a part of the video marked unusable (list_matches no_clips) are left out and listed in
     skipped with the reason; tell the user.
     Returns the clip with its status; asking again for the same clip returns the existing one."""
     return await _tool(core.create_clip, action_ids=action_ids, tag_ids=tag_ids, caption=caption, title=title,
                        before_s=before_s, after_s=after_s, slow_motion=slow_motion, skill_offsets=skill_offsets,
-                       set_lines=set_lines, set_freeze_s=set_freeze_s)
+                       set_lines=set_lines, set_freeze_s=set_freeze_s, set_checks=set_checks)
 
 
 @mcp.tool()
@@ -414,6 +419,19 @@ async def video_frame(match_id: int, t: float | None = None, set_number: int | N
     return [result, Image(path=calibration.frame_path(result["file"]))]
 
 
+@mcp.tool(description=(
+    "Staff: consecutive frames of a match video around video second t (up to 12, each labelled with its exact "
+    "time; step = frames between them), optionally crop=[x0,y0,x1,y1] of each, enlarged. Use it to check what "
+    "the automatic tools propose before giving a clip or a number: the frame where the ball leaves the "
+    "setter's hands, where the attacker is, whether a touch really happened. Action times in the scout are "
+    "approximate (whole seconds): look around them."))
+async def video_frames(match_id: int, t: float, before: int = 3, after: int = 3, step: int = 1,
+                       crop: list[int] | None = None) -> list:
+    result = await _tool(calibration.video_frames, match_id=match_id, t=t, before=before, after=after, step=step,
+                         crop=crop)
+    return [result, Image(path=calibration.frame_path(result["file"]))]
+
+
 @mcp.tool(description="Staff: save the net calibration of a match video (read it with video_frame first). "
           + calibration.HELP + " Then call video_frame again to check the magenta lines sit on the posts, the net "
           "top and the floor.")
@@ -468,6 +486,7 @@ class ClipRequest(BaseModel):
     skill_offsets: dict[str, float] | None = None
     set_lines: bool = False
     set_freeze_s: float = 3.0
+    set_checks: dict[str, dict] | None = None
 
 
 @app.get("/healthz", include_in_schema=False)

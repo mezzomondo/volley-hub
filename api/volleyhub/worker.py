@@ -117,26 +117,54 @@ def _read(cap, start: float, end: float, fps: float):
 
 
 def _zoom(frame, clean, box, color) -> None:
-    """Inset (top right) of the attacker at the set touch: the whole body with room around for the approach."""
+    """Two insets at the bottom right (usually empty floor in front of the camera) on the attacker at the set
+    touch: the whole body, and the feet larger; the attacker is also boxed on the court."""
     import cv2
-    x1, y1, x2, y2 = box
-    w, h = x2 - x1, y2 - y1
-    cx, cy = (x1 + x2) / 2, (y1 + y2) / 2
-    ch = h * 1.5
-    cw = max(w * 2.4, ch * 0.8)
-    a, b = int(max(0, cx - cw / 2)), int(max(0, cy - ch / 2))
-    c, d = int(min(W, cx + cw / 2)), int(min(H, cy + ch / 2))
-    crop = clean[b:d, a:c]
-    if crop.size == 0:
-        return
-    scale = min(3.0, 440 / crop.shape[0], 520 / crop.shape[1])
-    big = cv2.resize(crop, (int(crop.shape[1] * scale), int(crop.shape[0] * scale)), interpolation=cv2.INTER_CUBIC)
-    bh, bw = big.shape[:2]
-    X, Y = W - bw - 20, 20
-    frame[Y:Y + bh, X:X + bw] = big
-    cv2.rectangle(frame, (X - 2, Y - 2), (X + bw + 1, Y + bh + 1), color, 2)
-    cv2.rectangle(frame, (int(x1), int(y1)), (int(x2), int(y2)), color, 1)
-    _paste(frame, _text_patch("attacker at the set contact", 18, color), X, Y + bh + 8)
+    x1, y1, x2, y2 = [float(v) for v in box]
+    h = y2 - y1
+    cx = (x1 + x2) / 2
+    parts = []
+    for (a, b, c, d) in ((cx - 0.55 * h, y1 - 0.15 * h, cx + 0.55 * h, y2 + 0.1 * h),     # body
+                         (cx - 0.45 * h, y1 + 0.62 * h, cx + 0.45 * h, y2 + 0.12 * h)):   # feet
+        a, b, c, d = int(max(0, a)), int(max(0, b)), int(min(W, c)), int(min(H, d))
+        crop = clean[b:d, a:c]
+        if crop.size == 0:
+            return
+        sc = 250 / crop.shape[0]
+        parts.append(cv2.resize(crop, (int(crop.shape[1] * sc), 250), interpolation=cv2.INTER_CUBIC))
+    body, feet = parts
+    Y = H - 70 - 250
+    X = W - 20 - feet.shape[1] - 10 - body.shape[1]
+    for img, x in ((body, X), (feet, X + body.shape[1] + 10)):
+        frame[Y:Y + 250, x:x + img.shape[1]] = img
+        cv2.rectangle(frame, (x - 2, Y - 2), (x + img.shape[1] + 1, Y + 251), color, 2)
+    cv2.rectangle(frame, (int(x1), int(y1)), (int(x2), int(y2)), color, 2)
+    _paste(frame, _text_patch("attacker at the set contact  |  feet", 18, color), X, Y - 34)
+
+
+class _Resampler:
+    """Writes source frames of any rate into the 30 fps clip by repeating or skipping them, so the clip plays at
+    real speed whatever the camera's frame rate (24, 25, 30, 60...). Stills are written as they are."""
+
+    def __init__(self, writer):
+        self.w, self.src_t, self.out_n = writer, 0.0, 0
+
+    def write(self, img, dt: float | None = None) -> None:
+        if dt is None:   # a still frame: one output frame
+            self.w.write(img)
+            return
+        self.src_t += dt
+        while self.out_n / FPS < self.src_t:
+            self.w.write(img)
+            self.out_n += 1
+
+    def hold(self, n: int) -> None:
+        """Account for n still frames written in between (they do not move the source clock)."""
+        self.src_t += n / FPS
+        self.out_n += n
+
+    def release(self) -> None:
+        self.w.release()
 
 
 def render_set_lines(spec: dict, final: Path, work: Path) -> list[dict]:
@@ -162,6 +190,7 @@ def render_set_lines(spec: dict, final: Path, work: Path) -> list[dict]:
             continue
         cap, fps = cap_for(seg)
         small = [setlines.small_frame(img) for img in _read(cap, seg["start"], seg["end"], fps)]
+        setlines.FPS = fps   # times in seconds come from frame numbers: use this video's frame rate
         pieces = setlines.flights(setlines.track(small, W, H))
         cal = seg.get("calibration") or setlines.DEFAULT_CALIBRATION
         seg["_cand"] = {side: setlines.find_set(pieces, seg["set_hint"] - seg["start"],
@@ -181,7 +210,7 @@ def render_set_lines(spec: dict, final: Path, work: Path) -> list[dict]:
     freeze = float(spec.get("set_freeze_s") or 0)
     colors: dict[str, tuple] = {}
     raw = work / "raw.mp4"
-    out = cv2.VideoWriter(str(raw), cv2.VideoWriter_fourcc(*"mp4v"), FPS, (W, H))
+    out = _Resampler(cv2.VideoWriter(str(raw), cv2.VideoWriter_fourcc(*"mp4v"), FPS, (W, H)))
     results, past, group, last = [], [], [], None
 
     def closing_still():
@@ -211,12 +240,14 @@ def render_set_lines(spec: dict, final: Path, work: Path) -> list[dict]:
             _paste(img, _text_patch("* set not scouted: the setter on court", 15), 20, y)
         for _ in range(int(FPS * 5)):
             out.write(img)
+        out.hold(int(FPS * 5))
 
     for i, seg in enumerate(segs):
         if i and seg["match_id"] != segs[i - 1]["match_id"]:   # another camera: start the picture again
             closing_still()
             past, group = [], []
         cap, fps = cap_for(seg)
+        setlines.FPS = fps
         cand = seg.get("_cand") or {}
         s = cand.get(side_of.get((seg["match_id"], seg.get("set_number"), seg.get("team_id")), "near"))
         unconfirmed = False
@@ -230,20 +261,37 @@ def render_set_lines(spec: dict, final: Path, work: Path) -> list[dict]:
                 ok = None
             if ok is False:
                 s, unconfirmed = None, True
+        chk = seg.get("check") or {}
+        checked = chk.get("set_s") is not None
+        if checked:   # touches checked on the frames win over the automatic ones
+            t_set = chk["set_s"] - seg["start"]
+            t_att = chk["attack_s"] - seg["start"] if chk.get("attack_s") is not None else None
+            same = s and abs(s["t_set"] - t_set) < 0.25 and (t_att is None or abs(s["t_attack"] - t_att) < 0.25)
+            if same:   # keep the tracked flight for the line, at the checked times
+                s = dict(s, t_set=t_set, t_attack=t_att if t_att is not None else s["t_attack"])
+            else:
+                s = {"t_set": t_set, "t_attack": t_att, "cx": None, "cy": None}
+            unconfirmed = False
         setter = seg.get("setter")
         color = colors.setdefault(setter, SETTER_COLORS[len(colors) % len(SETTER_COLORS)]) if setter else SETTER_COLORS[0]
         caption = seg.get("caption") or ""
         label = f"{caption}   set by {setter}{'*' if seg.get('setter_inferred') else ''}" if setter else caption
         r = {"action_id": seg.get("action_id"), "caption": caption, "setter": setter,
              "setter_inferred": seg.get("setter_inferred") or None,
-             "flight_s": round(s["t_attack"] - s["t_set"], 2) if s else None,
-             "note": "ball lost before the attack: no time" if unconfirmed else None}
+             "flight_s": round(s["t_attack"] - s["t_set"], 2) if s and s.get("t_attack") is not None else None,
+             "note": "ball lost before the attack: no time" if unconfirmed else None,
+             "checked": True if checked else None}
         if seg.get("attack_hint") is not None:
             results.append(r)
             group.append(r)
         frozen = False
         attacker = None
-        if s and freeze > 0:   # who receives the set: followed back from the attack touch (setlines.py)
+        if s and freeze > 0 and chk.get("attacker_xy"):   # pointed at on the frames: the player nearest to it
+            at = next(iter(_read(cap, seg["start"] + s["t_set"], seg["start"] + s["t_set"] + 1 / fps, fps)), None)
+            if at is not None:
+                attacker = setlines.person_near(at, chk["attacker_xy"])
+        elif s and freeze > 0 and s.get("cx") is not None and s.get("t_attack") is not None:
+            # who receives the set: followed back from the attack touch (setlines.py)
             cal = seg.get("calibration") or setlines.DEFAULT_CALIBRATION
             side = side_of.get((seg["match_id"], seg.get("set_number"), seg.get("team_id")), "near")
             span = list(_read(cap, seg["start"] + s["t_set"], seg["start"] + s["t_attack"] + 0.5 / fps, fps))
@@ -258,30 +306,33 @@ def render_set_lines(spec: dict, final: Path, work: Path) -> list[dict]:
             last = img.copy()   # the closing still starts from a clean frame
             for line, c in past:
                 cv2.polylines(img, [line], False, c, 1, cv2.LINE_AA)
-            if s and t >= s["t_set"]:
+            if s and s.get("cx") is not None and t >= s["t_set"]:
                 line = setlines.polyline(s, t)
                 cv2.polylines(img, [line], False, color, 2, cv2.LINE_AA)
                 cv2.circle(img, tuple(line[0]), 2, color, -1, cv2.LINE_AA)
                 if t >= s["t_attack"]:
                     cv2.circle(img, tuple(line[-1]), 2, color, -1, cv2.LINE_AA)
-            if s:
+            if s and s.get("t_attack") is not None:
                 shown = 0.0 if t < s["t_set"] else min(t, s["t_attack"]) - s["t_set"]
                 _paste(img, _text_patch(f"set flight {shown:.1f} s", 34, color if t >= s["t_set"] else (255, 255, 255)),
                        20, 20)
+            elif s:
+                pass   # set touch checked, attack touch not given: freeze only, no timer
             elif seg.get("attack_hint") is not None:
                 _paste(img, _text_patch("set not confirmed on video" if unconfirmed else "set not found on video",
                                         24), 20, 20)
             _paste(img, _text_patch(label, 22), 20, H - 62)
-            out.write(img)
+            out.write(img, 1 / fps)   # source frames at the video's rate, the clip at 30 fps
             if s and freeze > 0 and not frozen and t >= s["t_set"]:
                 frozen = True
                 still = img.copy()
-                _paste(still, _text_patch("set contact", 24, color), 20, 84)
+                _paste(still, _text_patch("set contact (checked)" if checked else "set contact", 24, color), 20, 84)
                 if attacker is not None:
                     _zoom(still, last, attacker, color)
                 for _ in range(int(FPS * freeze)):
                     out.write(still)
-        if s:
+                out.hold(int(FPS * freeze))
+        if s and s.get("cx") is not None:
             past.append((setlines.polyline(s), color))
     closing_still()
     out.release()

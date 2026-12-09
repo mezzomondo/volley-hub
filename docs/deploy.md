@@ -101,6 +101,10 @@ the set and the attack overlap the net and the players and the times are wrong. 
 scripts/vh admin set-lines-off --match-id 5 --note "camera low behind the baseline"   # no --note: back on
 ```
 
+The automatic touches are proposals: from an AI, Claude checks them with `video_frames` (consecutive frames,
+crop on the setter's hands) and passes what it saw in `create_clip` `set_checks` ({action_id: {set_s, attack_s,
+attacker_xy}}), which win over the automatic values and work also on matches with set lines off.
+
 Setter names in the clip are the person's first alias, else the first name.
 
 Other admin commands:

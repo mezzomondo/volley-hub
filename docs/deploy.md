@@ -93,6 +93,14 @@ From an AI, staff calibrate without the terminal: "calibrate the net of match N"
 pixel ruler, `zoom` on each post) and `set_calibration`; the current calibration is drawn in magenta to check it.
 The camera is never in the same place: do it after each new match.
 
+Set lines need a camera high and to the side (like the Onyx home hall): with a low camera behind the baseline
+the set and the attack overlap the net and the players and the times are wrong. Turn them off for such a match
+(create_clip set_lines then leaves its attacks out and says why; normal clips are not affected):
+
+```sh
+scripts/vh admin set-lines-off --match-id 5 --note "camera low behind the baseline"   # no --note: back on
+```
+
 Setter names in the clip are the person's first alias, else the first name.
 
 Other admin commands:

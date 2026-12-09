@@ -219,13 +219,25 @@ def render_set_lines(spec: dict, final: Path, work: Path) -> list[dict]:
         cap, fps = cap_for(seg)
         cand = seg.get("_cand") or {}
         s = cand.get(side_of.get((seg["match_id"], seg.get("set_number"), seg.get("team_id")), "near"))
+        unconfirmed = False
+        if s and s.get("lost_end"):   # the ball was lost at the end of the set: was it really hit there?
+            cal = seg.get("calibration") or setlines.DEFAULT_CALIBRATION
+            at = next(iter(_read(cap, seg["start"] + s["t_attack"], seg["start"] + s["t_attack"] + 1 / fps, fps)), None)
+            try:
+                ok = setlines.hand_at_ball(at, tuple(setlines.pos(s, s["t_attack"])), cal) if at is not None else None
+            except Exception as e:  # noqa: BLE001 - keep the set when the check cannot run
+                log.warning("touch check failed: %s", e)
+                ok = None
+            if ok is False:
+                s, unconfirmed = None, True
         setter = seg.get("setter")
         color = colors.setdefault(setter, SETTER_COLORS[len(colors) % len(SETTER_COLORS)]) if setter else SETTER_COLORS[0]
         caption = seg.get("caption") or ""
         label = f"{caption}   set by {setter}{'*' if seg.get('setter_inferred') else ''}" if setter else caption
         r = {"action_id": seg.get("action_id"), "caption": caption, "setter": setter,
              "setter_inferred": seg.get("setter_inferred") or None,
-             "flight_s": round(s["t_attack"] - s["t_set"], 2) if s else None}
+             "flight_s": round(s["t_attack"] - s["t_set"], 2) if s else None,
+             "note": "ball lost before the attack: no time" if unconfirmed else None}
         if seg.get("attack_hint") is not None:
             results.append(r)
             group.append(r)
@@ -257,7 +269,8 @@ def render_set_lines(spec: dict, final: Path, work: Path) -> list[dict]:
                 _paste(img, _text_patch(f"set flight {shown:.1f} s", 34, color if t >= s["t_set"] else (255, 255, 255)),
                        20, 20)
             elif seg.get("attack_hint") is not None:
-                _paste(img, _text_patch("set not found on video", 24), 20, 20)
+                _paste(img, _text_patch("set not confirmed on video" if unconfirmed else "set not found on video",
+                                        24), 20, 20)
             _paste(img, _text_patch(label, 22), 20, H - 62)
             out.write(img)
             if s and freeze > 0 and not frozen and t >= s["t_set"]:

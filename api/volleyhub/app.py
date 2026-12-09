@@ -137,7 +137,8 @@ async def _tool(fn, **kwargs):
 @mcp.tool()
 async def list_matches(team: str | None = None) -> list[dict]:
     """Matches you can see, oldest first. Optional team name filter (partial match). no_clips, when present,
-    says which part of the video cannot be used for clips (e.g. camera knocked over): the stats are fine."""
+    says which part of the video cannot be used for clips (e.g. camera knocked over): the stats are fine.
+    set_lines_off, when present: the camera does not allow set lines (create_clip set_lines) for that match."""
     return await _tool(core.list_matches, team=team)
 
 

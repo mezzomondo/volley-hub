@@ -62,7 +62,8 @@ def list_matches(user: User, team: str | None = None) -> list[dict]:
                m.home_sets, m.visiting_sets, m.set_scores,
                exists (select 1 from video where match_id = m.id) as has_video,
                (select string_agg(r ->> 'note', '; ') from video vv, jsonb_array_elements(vv.no_clips) r
-                 where vv.match_id = m.id) as no_clips
+                 where vv.match_id = m.id) as no_clips,
+               (select string_agg(vv.set_lines_off, '; ') from video vv where vv.match_id = m.id) as set_lines_off
         from match m join team h on h.id = m.home_team_id join team v on v.id = m.visiting_team_id
         where {' and '.join(where)}
         order by m.played_on""", params)
@@ -372,12 +373,16 @@ _SET_INFO = """
     left join person sp on sp.id = case when prev.skill = 'Set' then prev.person_id else mp.person_id end"""
 
 
-def _drop_no_clip(segments: list[dict]) -> tuple[list[dict], list[dict], list[int]]:
-    """Leave out segments that overlap a part of the video marked unusable (video.no_clips)."""
+def _drop_no_clip(segments: list[dict], set_lines: bool = False) -> tuple[list[dict], list[dict], list[int]]:
+    """Leave out segments that overlap a part of the video marked unusable (video.no_clips), and with set
+    lines the matches whose camera does not allow them (video.set_lines_off)."""
     ids = sorted({x["match_id"] for x in segments})
     ranges: dict[int, list] = {}
-    for r in db.fetch_all("select match_id, no_clips from video where match_id = any(%s)", (ids,)):
+    for r in db.fetch_all("select match_id, no_clips, set_lines_off from video where match_id = any(%s)", (ids,)):
         ranges.setdefault(r["match_id"], []).extend(r["no_clips"] or [])
+        if set_lines and r["set_lines_off"]:
+            ranges[r["match_id"]].append({"from_s": 0, "to_s": 1e9,
+                                          "note": "no set lines for this match: " + r["set_lines_off"]})
     keep, skipped = [], []
     for x in segments:
         bad = next((g for g in ranges.get(x["match_id"], [])
@@ -478,7 +483,7 @@ def create_clip(user: User, *, action_ids: list[int] | None = None, tag_ids: lis
                              "slowmo": [round(max(0.0, t - 1), 2), round(t + 1, 2)] if slow_motion else None,
                              "caption": caption or f"Set {r['set_number']}   {r['label']}", "_tid": i})
 
-    segments, skipped, kept_actions = _drop_no_clip(segments)
+    segments, skipped, kept_actions = _drop_no_clip(segments, set_lines)
     if not segments:
         raise ValueError("no usable video for these actions: " + "; ".join(sorted({x["reason"] for x in skipped})))
     spec = {"version": 1, "segments": segments}

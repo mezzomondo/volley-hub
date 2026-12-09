@@ -52,8 +52,13 @@ def small_frame(img) -> np.ndarray:
     return cv2.resize(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY), (IN_W, IN_H), interpolation=cv2.INTER_AREA)
 
 
+HIGH, LOW = 0.5, 0.25   # model confidence: sure / only if it sits on the flight already found (see flights)
+
+
 def track(small: list[np.ndarray], width: int, height: int) -> np.ndarray:
-    """Ball position per frame from 512x288 grayscale frames: rows (frame, x, y) in full-size pixels."""
+    """Ball position per frame from 512x288 grayscale frames: rows (frame, x, y, confidence) in full-size
+    pixels, confidence >= LOW. Near the hands and the net band the model is often unsure (0.3-0.5) about a
+    ball it sees well elsewhere: those points are kept and used only where they continue a flight."""
     import cv2
     sess = _model()
     name = sess.get_inputs()[0].name
@@ -65,24 +70,34 @@ def track(small: list[np.ndarray], width: int, height: int) -> np.ndarray:
         x = (np.stack(batch).astype(np.float32) / 255.0)[None]
         heat = sess.run(None, {name: x})[0][0]
         for i in range(n):
-            _, binary = cv2.threshold(heat[i], 0.5, 1.0, cv2.THRESH_BINARY)
+            hm = heat[i]
+            conf = float(hm.max())
+            if conf < LOW:
+                continue
+            _, binary = cv2.threshold(hm, max(LOW, conf * 0.5), 1.0, cv2.THRESH_BINARY)
             cs, _ = cv2.findContours((binary * 255).astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
             if cs:
                 m = cv2.moments(max(cs, key=cv2.contourArea))
                 if m["m00"]:
-                    out.append((b + i, m["m10"] / m["m00"] * width / IN_W, m["m01"] / m["m00"] * height / IN_H))
-    return np.array(out, dtype=float).reshape(-1, 3)
+                    out.append((b + i, m["m10"] / m["m00"] * width / IN_W, m["m01"] / m["m00"] * height / IN_H,
+                                conf))
+    return np.array(out, dtype=float).reshape(-1, 4)
 
 
 # ------------------------------------------------------------------ flights
 
 def _clean(a: np.ndarray) -> np.ndarray:
-    """Drop isolated jumps (a detection far from both neighbours)."""
+    """Drop short jumps: runs of 1-3 detections far from the points before and after them (the model locked on
+    a head or a hand for a frame or two), when the points around the run agree with each other."""
     keep = np.ones(len(a), bool)
-    for i in range(1, len(a) - 1):
-        d1 = np.hypot(*(a[i, 1:] - a[i - 1, 1:])) / max(1, a[i, 0] - a[i - 1, 0])
-        d2 = np.hypot(*(a[i, 1:] - a[i + 1, 1:])) / max(1, a[i + 1, 0] - a[i, 0])
-        keep[i] = not (d1 > 60 and d2 > 60)
+    speed = lambda i, j: np.hypot(*(a[j, 1:] - a[i, 1:])) / max(1, abs(a[j, 0] - a[i, 0]))  # noqa: E731
+    for run in (1, 2, 3):
+        for i in range(1, len(a) - run):
+            j = i + run   # a[i:j] is the run, a[i-1] before, a[j] after
+            if not keep[i - 1] or not keep[j] or not keep[i:j].all() or a[j, 0] - a[i - 1, 0] > run + 6:
+                continue
+            if speed(i - 1, i) > 40 and speed(j - 1, j) > 40 and speed(i - 1, j) < 25:
+                keep[i:j] = False
     return a[keep]
 
 
@@ -143,13 +158,37 @@ def _merge(a, pieces):
         va, vb = _vel(p, t), _vel(b, t)
         if gap < 15 and np.linalg.norm(va - vb) < 0.3 * max(np.linalg.norm(va), np.linalg.norm(vb), 1):
             cx, cy, _ = _fit(a[p["i"]:b["j"]], 3)
-            out[-1] = {"i": p["i"], "j": b["j"], "f0": p["f0"], "f1": b["f1"], "cx": cx, "cy": cy}
+            out[-1] = {"i": p["i"], "j": b["j"], "f0": p["f0"], "f1": b["f1"], "cx": cx, "cy": cy, "deg": 3}
         else:
             out.append(b)
     return out
 
 
+def _promote(a: np.ndarray) -> np.ndarray:
+    """Keep the unsure detections that sit on the local trajectory: for each one, a quadratic through the
+    nearest sure points before it (or after it), at most 8 frames away, must pass within 12 px. Accepted
+    points count as sure for the next ones, so a flight can be followed through a few doubtful frames."""
+    sure = {int(r[0]): r[1:3] for r in a if r[3] >= HIGH}
+    unsure = {int(r[0]): r[1:3] for r in a if r[3] < HIGH}
+    for direction in (1, -1):
+        for f in sorted(unsure, reverse=direction < 0):
+            if f in sure:
+                continue
+            near = [g for g in sorted(sure, reverse=direction > 0) if 0 < (f - g) * direction <= 8][:6]
+            if len(near) < 4:
+                continue
+            t = np.array(near, float) / FPS
+            xy = np.array([sure[g] for g in near])
+            pred = np.array([np.polyval(np.polyfit(t, xy[:, k], 2), f / FPS) for k in (0, 1)])
+            if np.hypot(*(pred - unsure[f])) <= 12:
+                sure[f] = unsure[f]
+    return np.array([(f, *sure[f]) for f in sorted(sure)], dtype=float).reshape(-1, 3)
+
+
 def flights(a: np.ndarray) -> list[dict]:
+    if a.shape[1] == 4:   # clean the sure points, then let unsure ones join where they continue a flight
+        sure = _clean(a[a[:, 3] >= HIGH][:, :3])
+        a = _promote(np.vstack([np.hstack([sure, np.ones((len(sure), 1))]), a[a[:, 3] < HIGH]]))
     a = _clean(a)
     return _merge(a, _segment(a)) if len(a) >= MIN_PTS * 2 else []
 
@@ -182,7 +221,8 @@ def find_set(pieces: list[dict], set_hint: float, attack_hint: float, zone: int 
         t1, g1 = _meet(A, N) if N else (0.0, 1e9)
         if g0 > 40:   # the tracker lost the ball at the touch: the flight's own first point
             t0 = (A["f0"] - 0.5) / FPS
-        if g1 > 40:   # ... or last point (a hard hit is often missed for a few frames)
+        lost_end = N is None or g1 > 40
+        if lost_end:   # ... or last point (a hard hit is often missed for a few frames)
             t1 = (A["f1"] + 0.5) / FPS
         dur = t1 - t0
         if not 0.3 <= dur <= 2.3 or abs(t0 - set_hint) > 2.2 or abs(t1 - attack_hint) > 2.2:
@@ -197,7 +237,7 @@ def find_set(pieces: list[dict], set_hint: float, attack_hint: float, zone: int 
         faster = N is not None and np.linalg.norm(_vel(N, t1 + 0.04)) > 1.2 * np.linalg.norm(_vel(A, t1 - 0.04))
         score = (-abs(t0 - set_hint) - abs(t1 - attack_hint) + apex_inside + faster + 0.5 * min(dur, 1.2))
         if best is None or score > best["score"]:
-            best = {"score": score, "t_set": t0, "t_attack": t1, "cx": A["cx"], "cy": A["cy"]}
+            best = {"score": score, "t_set": t0, "t_attack": t1, "cx": A["cx"], "cy": A["cy"], "lost_end": lost_end}
     return best
 
 
@@ -335,3 +375,26 @@ def attacker_at_set(frames: list[np.ndarray], ball: tuple[float, float], side: s
         if (fy > ly + 0.12 * h) if side == "near" else (fy < ly - 0.12 * h):
             return cur[:4]
     return None
+
+
+def hand_at_ball(frame: np.ndarray, ball: tuple[float, float], cal: dict) -> bool | None:
+    """Is a player at the net touching the ball here (a raised hand at it)? Used when the ball was lost at the
+    end of the set: if nobody is at the ball, the ball was lost before the attack, not hit, and the time would
+    be too short. None when the person detector is not available."""
+    global _people
+    if not PERSON_MODEL.is_file() or "left_base" not in cal:
+        return None
+    if _people is None:
+        _people = People()
+    bx, by = ball
+    x0 = int(np.clip(bx - 320, 0, frame.shape[1] - 640))
+    y0 = int(np.clip(by - 120, 0, frame.shape[0] - 560))
+    for b in _people(frame[y0:y0 + 560, x0:x0 + 640]):
+        b = b.copy()
+        b[[0, 2]] += x0
+        b[[1, 3]] += y0
+        w, h = b[2] - b[0], b[3] - b[1]
+        if (b[0] - 0.25 * w <= bx <= b[2] + 0.25 * w and b[1] - 0.45 * h <= by <= b[1] + 0.2 * h
+                and abs(b[3] - _floor_y((b[0] + b[2]) / 2, cal)) <= 0.8 * h):
+            return True
+    return False

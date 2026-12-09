@@ -60,6 +60,9 @@ def main(argv: list[str] | None = None) -> None:
     nc.add_argument("--to-s", type=float, help="video seconds; default: end of the video")
     nc.add_argument("--note", help='why, e.g. "set 3: tripod hit by the ball"')
     nc.add_argument("--clear", action="store_true", help="remove all ranges of this match")
+    so = sub.add_parser("set-lines-off", help="this match's camera does not allow set lines (create_clip says why)")
+    so.add_argument("--match-id", type=int, required=True)
+    so.add_argument("--note", help='why, e.g. "camera low behind the baseline"; omit to turn set lines back on')
     ic = sub.add_parser("import-clips", help="add clips made outside the hub (manifest from scripts/clip-manifest.py)")
     ic.add_argument("manifest")
     args = ap.parse_args(argv)
@@ -140,6 +143,11 @@ def main(argv: list[str] | None = None) -> None:
                                (json.dumps([{"from_s": round(start, 1), "to_s": round(end, 1), "note": note}]),
                                 args.match_id)).fetchone()
         print(f"no clips from {start:.0f} s to {end:.0f} s ({note})" if row else "no video for that match")
+    elif args.cmd == "set-lines-off":
+        with db.conn() as conn:
+            row = conn.execute("update video set set_lines_off = %s where match_id = %s returning id",
+                               (args.note or None, args.match_id)).fetchone()
+        print(("set lines off: " + args.note if args.note else "set lines on") if row else "no video for that match")
     elif args.cmd == "import-clips":
         from . import clipfiles
         print(clipfiles.import_manifest(args.manifest))

@@ -651,10 +651,56 @@ def run_query(user: User, sql: str, limit: int = 200) -> list[dict]:
     return _plain(rows)
 
 
-def player_notes(user: User, player: str) -> list[dict]:
+def staff_notes(user: User, *, player: str | None = None, team: str | None = None, area: str | None = None,
+                since: str | None = None, kind: str = "all") -> list[dict]:
+    """Coach notes, newest first: on players (player set) and on the whole team (player null). Staff only."""
     if not user.is_staff:
         raise Forbidden("staff only")
-    return _plain(db.fetch_all("""
-        select n.id, p.full_name, t.name as team, n.noted_on, n.body, n.created_by
-        from staff_note n join person p on p.id = n.person_id left join team t on t.id = n.team_id
-        where p.full_name ilike %s order by n.noted_on desc""", (f"%{player}%",)))
+    if kind not in ("all", "player", "team"):
+        raise ValueError("kind must be all, player or team")
+    where, params = ["true"], {}
+    if player:
+        where.append("(p.full_name ilike %(player)s or exists (select 1 from unnest(p.aliases) a where a ilike %(player)s))")
+        params["player"] = f"%{player}%"
+    if team:
+        where.append("t.name ilike %(team)s")
+        params["team"] = f"%{team}%"
+    if area:
+        where.append("n.area ilike %(area)s")
+        params["area"] = f"%{area}%"
+    if since:
+        where.append("n.noted_on >= %(since)s::date")
+        params["since"] = since
+    if kind == "player" or player:
+        where.append("n.person_id is not null")
+    elif kind == "team":
+        where.append("n.person_id is null")
+    return _plain(db.fetch_all(f"""
+        select n.noted_on, p.full_name as player, t.name as team, n.area, n.body as note
+        from staff_note n left join person p on p.id = n.person_id left join team t on t.id = n.team_id
+        where {" and ".join(where)}
+        order by n.noted_on desc, p.full_name nulls first, n.id""", params))
+
+
+def import_notes(team: str, players: list[dict], team_notes: list[dict]) -> str:
+    """Replace the imported notes of one team: players [{date, player, area, note}], team [{date, area, note}].
+    Players are matched by full name or alias, never by shirt number; unknown names are reported, not created."""
+    with db.conn() as c:
+        row = c.execute("select id from team where name = %s", (team,)).fetchone()
+        if row is None:
+            raise ValueError(f"unknown team: {team}")
+        team_id = row["id"]
+        people = {}
+        for r in c.execute("select id, full_name, aliases from person").fetchall():
+            for n in [r["full_name"], *r["aliases"]]:
+                people.setdefault(n.strip().lower(), r["id"])
+        unknown = sorted({n["player"] for n in players if n["player"].strip().lower() not in people})
+        if unknown:
+            raise ValueError("unknown players (add them with vh squad, or as aliases): " + ", ".join(unknown))
+        c.execute("delete from staff_note where team_id = %s and created_by = 'import'", (team_id,))
+        rows = [(people[n["player"].strip().lower()], n) for n in players] + [(None, n) for n in team_notes]
+        for pid, n in rows:
+            c.execute("""insert into staff_note (person_id, team_id, noted_on, area, body, created_by)
+                         values (%s, %s, %s, %s, %s, 'import')""",
+                      (pid, team_id, n["date"], n.get("area") or None, n["note"]))
+    return f"{team}: {len(players)} player notes, {len(team_notes)} team notes"

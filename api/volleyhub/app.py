@@ -265,6 +265,17 @@ async def scout_check(match_id: int | None = None) -> list[dict]:
 
 
 @mcp.tool()
+async def staff_notes(player: str | None = None, team: str | None = None, area: str | None = None,
+                      since: str | None = None, kind: str = "all") -> list[dict]:
+    """Staff: the coach's notes, newest first, each with date, player (null for a team note), team, area
+    (e.g. setting, reception, block, mindset, role, rotations, priorities) and note. Filters: player (partial
+    name), team, area (partial), since (YYYY-MM-DD), kind = all | player | team. Notes are dated and never
+    overwritten, so older notes show how a player changed: read them in order. Confidential: never quote them
+    to players."""
+    return await _tool(core.staff_notes, player=player, team=team, area=area, since=since, kind=kind)
+
+
+@mcp.tool()
 async def phases(team: str | None = None, opponent: str | None = None, match_id: int | None = None,
                  group_by: str = "none") -> list[dict]:
     """Rally phases for one team (default: our team): side-out % (receiving rallies won), break-point %

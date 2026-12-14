@@ -65,6 +65,8 @@ def main(argv: list[str] | None = None) -> None:
     so.add_argument("--note", help='why, e.g. "camera low behind the baseline"; omit to turn set lines back on')
     ic = sub.add_parser("import-clips", help="add clips made outside the hub (manifest from scripts/clip-manifest.py)")
     ic.add_argument("manifest")
+    nt = sub.add_parser("import-notes", help="replace a team's imported coach notes (JSON from vh notes)")
+    nt.add_argument("file")
     args = ap.parse_args(argv)
 
     if args.cmd == "create-user":
@@ -148,6 +150,13 @@ def main(argv: list[str] | None = None) -> None:
             row = conn.execute("update video set set_lines_off = %s where match_id = %s returning id",
                                (args.note or None, args.match_id)).fetchone()
         print(("set lines off: " + args.note if args.note else "set lines on") if row else "no video for that match")
+    elif args.cmd == "import-notes":
+        from . import core
+        data = json.load(open(args.file))
+        try:
+            print(core.import_notes(data["team"], data["players"], data["team_notes"]))
+        except ValueError as e:
+            sys.exit(str(e))
     elif args.cmd == "import-clips":
         from . import clipfiles
         print(clipfiles.import_manifest(args.manifest))

@@ -5,6 +5,8 @@
 #   vh publish --team "Onyx NVL" --dvw match.dvw [--video match.MOV] [--archive-original] [--no-transcode]
 #              [--no-clips-set 3 --no-clips-note "set 3: tripod hit by the ball"]   (stats stay, no clips there)
 #   vh squad   --team "Onyx NVL" --season 2026-27 players.csv [--dv-names "Onyx,Onyx London"] [--gender men] [--league "..."]
+#   vh notes   --team "Onyx NVL" <stagione dir>   load player_notes.csv and team_notes.csv (staff only on the server;
+#                        replaces the notes loaded before for that team)
 #   vh user    create-user --name "Casey Hudson" --role player --team "Onyx NVL"
 #   vh user    list-users | revoke --name ... | rotate-token --name ...
 #   vh admin   scout-check --match-id 2 | set-competition --match-id 2 --competition "NVL Division 2"
@@ -102,6 +104,28 @@ case $cmd in
     aws s3 cp --only-show-errors "$csv" "s3://$BUCKET/$key"
     args=""; for a in "${rest[@]}"; do args+=" $(q "$a")"; done
     remote "/opt/volley-hub/deploy/bin/load-squad.sh $(q "$key")$args"
+    ;;
+  notes)
+    team= dir=
+    while [ $# -gt 0 ]; do case $1 in --team) team=$2; shift 2 ;; *) dir=$1; shift ;; esac; done
+    [ -n "$team" ] && [ -d "$dir" ] || { echo "usage: vh notes --team \"Onyx NVL\" <dir with player_notes.csv, team_notes.csv>" >&2; exit 2; }
+    tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+    python3 -I - "$team" "$dir" > "$tmp/notes.json" <<'PY'
+import csv, json, sys
+from pathlib import Path
+team, d = sys.argv[1], Path(sys.argv[2])
+def rows(name):
+    f = d / name
+    return [{k: (v or "").strip() for k, v in r.items()} for r in csv.DictReader(open(f, encoding="utf-8"))] if f.exists() else []
+players, team_notes = rows("player_notes.csv"), rows("team_notes.csv")
+for r in players + team_notes:
+    assert r.get("date") and r.get("note"), f"row without date or note: {r}"
+print(json.dumps({"team": team, "players": players, "team_notes": team_notes}))
+PY
+    key="notes/$(slug "$team").json"
+    aws s3 cp --only-show-errors "$tmp/notes.json" "s3://$BUCKET/$key"
+    remote "/opt/volley-hub/deploy/bin/import-notes.sh $(q "$key")"
+    aws s3 rm --only-show-errors "s3://$BUCKET/$key"
     ;;
   user|admin)
     args=""; for a in "$@"; do args+=" $(q "$a")"; done

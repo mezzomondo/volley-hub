@@ -43,6 +43,11 @@ scripts/vh publish --team "Onyx NVL" --dvw match.dvw --video match.MOV --no-clip
     --no-clips-note "set 3: tripod hit by the ball"
 scripts/vh admin no-clips --match-id 5 --from-s 3150 --note "..."     # or by video seconds; --clear to undo
 
+# coach notes (staff only): player_notes.csv (date,player,area,note) and team_notes.csv (date,area,note) from a
+# folder; each load replaces the team's previously loaded notes. Players are matched by name or alias.
+# The file is deleted from S3 after loading; the AI reads them with staff_notes (SQL queries cannot).
+scripts/vh notes --team "Onyx NVL" ~/Documents/Onyx/2026-27/Onyx_NVL/stagione
+
 # people
 scripts/vh user create-user --name "Casey Hudson" --role player --team "Onyx NVL"
 scripts/vh user create-user --name "Club Chair" --role staff

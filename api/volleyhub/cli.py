@@ -66,7 +66,7 @@ def main(argv: list[str] | None = None) -> None:
     ic = sub.add_parser("import-clips", help="add clips made outside the hub (manifest from scripts/clip-manifest.py)")
     ic.add_argument("manifest")
     nt = sub.add_parser("import-notes", help="replace a team's imported coach notes (JSON from vh notes)")
-    nt.add_argument("file")
+    nt.add_argument("file", help="JSON file, or - for stdin")
     args = ap.parse_args(argv)
 
     if args.cmd == "create-user":
@@ -152,7 +152,7 @@ def main(argv: list[str] | None = None) -> None:
         print(("set lines off: " + args.note if args.note else "set lines on") if row else "no video for that match")
     elif args.cmd == "import-notes":
         from . import core
-        data = json.load(open(args.file))
+        data = json.load(sys.stdin if args.file == "-" else open(args.file))
         try:
             print(core.import_notes(data["team"], data["players"], data["team_notes"]))
         except ValueError as e:

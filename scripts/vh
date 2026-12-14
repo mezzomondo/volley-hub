@@ -123,9 +123,9 @@ for r in players + team_notes:
 print(json.dumps({"team": team, "players": players, "team_notes": team_notes}))
 PY
     key="notes/$(slug "$team").json"
+    trap 'rm -rf "$tmp"; aws s3 rm --only-show-errors "s3://$BUCKET/$key" || true' EXIT
     aws s3 cp --only-show-errors "$tmp/notes.json" "s3://$BUCKET/$key"
     remote "/opt/volley-hub/deploy/bin/import-notes.sh $(q "$key")"
-    aws s3 rm --only-show-errors "s3://$BUCKET/$key"
     ;;
   user|admin)
     args=""; for a in "$@"; do args+=" $(q "$a")"; done
